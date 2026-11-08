@@ -24,7 +24,8 @@ test(`${scheme}: host resolves image paths against the document and enables webv
  };
  const vscode={
   Uri,
-  window:{registerCustomEditorProvider:(_id,value)=>{provider=value;return {dispose(){}};}},
+  window:{registerCustomEditorProvider:(_id,value)=>{provider=value;return {dispose(){}};},createOutputChannel:()=>({appendLine(){},show(){},dispose(){}})},
+  commands:{registerCommand:()=>({dispose(){}})},
   workspace:{workspaceFolders:[{uri:uri(scheme,'/project',scheme==='file'?'':'ssh-remote+host')}],onDidChangeTextDocument:()=>({dispose(){}}),onDidChangeConfiguration:()=>({dispose(){}}),getConfiguration:()=>({get:name=>name==='fontFamily'?"'Fira Code', monospace":14})},
  };
  const module={exports:{}};

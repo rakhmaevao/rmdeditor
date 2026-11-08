@@ -3,8 +3,17 @@ import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {marked} from 'marked';
 export function activate(context: vscode.ExtensionContext) {
+ // Diagnostics for editor lag and cursor jumps live in the "RMdEditor" output
+ // channel (Developer: Toggle Output / command rmdeditor.showLog).
+ const channel=vscode.window.createOutputChannel('RMdEditor');
+ const stamp=()=>{const now=new Date();return `${now.toLocaleTimeString('ru-RU',{hour12:false})}.${String(now.getMilliseconds()).padStart(3,'0')}`;};
+ const log=(message:string)=>channel.appendLine(`[${stamp()}] ${message}`);
+ context.subscriptions.push(channel,vscode.commands.registerCommand('rmdeditor.showLog',()=>channel.show(true)));
+ log('расширение активировано');
  context.subscriptions.push(vscode.window.registerCustomEditorProvider('rmdeditor.live', {
   async resolveCustomTextEditor(document, panel) {
+   const name=path.basename(document.uri.fsPath);
+   log(`${name}: редактор открыт`);
    const web = panel.webview;
    const documentDirectory=vscode.Uri.joinPath(document.uri,'..');
    web.options = {enableScripts:true,localResourceRoots:[vscode.Uri.joinPath(context.extensionUri,'dist'),documentDirectory,...(vscode.workspace.workspaceFolders??[]).map(folder=>folder.uri)]};
@@ -35,47 +44,132 @@ export function activate(context: vscode.ExtensionContext) {
    };
    const send = () => {
     const text=document.getText();
-    return web.postMessage({type:'document',text,version:document.version,imageSources:imageSources(text)});
+    const started=Date.now();
+    const sources=imageSources(text);
+    log(`${name}: отправка документа v${document.version}, ${text.length} символов (разбор изображений ${Date.now()-started} мс)`);
+    return web.postMessage({type:'document',text,version:document.version,imageSources:sources});
+   };
+   // Opens a text document and, with a fragment, jumps to the matching
+   // heading. Both literal heading text and slugified fragments match, since
+   // the slug transform is idempotent.
+   const openDocument=async(target:vscode.Uri,fragment?:string)=>{
+    const opened=await vscode.workspace.openTextDocument(target);
+    const editor=await vscode.window.showTextDocument(opened);
+    if(fragment===undefined)return;
+    const slug=(s:string)=>s.toLowerCase().trim().replace(/[^\p{L}\p{N}_\s-]/gu,'').replace(/\s+/g,'-');
+    let wanted:string;
+    try{wanted=decodeURIComponent(fragment);}catch{wanted=fragment;}
+    const goal=slug(wanted);
+    for(let i=0;i<opened.lineCount;i++){
+     const heading=/^#{1,6}\s+(.+?)\s*#*\s*$/.exec(opened.lineAt(i).text);
+     if(heading && slug(heading[1])===goal){editor.selection=new vscode.Selection(i,0,i,0);editor.revealRange(new vscode.Range(i,0,i,0));break;}
+    }
    };
    let queue = Promise.resolve();
+   // Every applied edit records the text it wrote and when. A change event
+   // landing outside the `applying` window right afterwards is either an echo
+   // of our own edit (no-op) or the model being rolled back (autosave racing
+   // the apply); rolling back must be restored or the webview edit gets lost.
+   let lastApply = 0;
+   let lastAppliedText = document.getText();
+   const applyText = async(text:string)=>{
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(document.uri,new vscode.Range(0,0,document.lineCount,0),text);
+    applying = true;
+    try {
+     const started=Date.now();
+     await vscode.workspace.applyEdit(edit);
+     lastApply=Date.now();
+     lastAppliedText=text;
+     log(`${name}: документ заменён целиком за ${Date.now()-started} мс, теперь v${document.version}`);
+    } finally { applying = false; }
+   };
    const messages = web.onDidReceiveMessage(message => {
-    if(message.type === 'ready') { void send(); return; }
+    if(message.type === 'log' && typeof message.text === 'string') { channel.appendLine(`[${stamp()}] [webview] ${message.text}`); return; }
+    if(message.type === 'ready') { log(`${name}: webview готов — отправляю документ`); void send(); return; }
     if(message.type === 'openLink' && typeof message.href === 'string') {
      const href=message.href;
      void (async()=>{
       if(/^(https?:|mailto:)/i.test(href)){await vscode.env.openExternal(vscode.Uri.parse(href));return;}
       if(/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('//'))return;
       const [file,fragment]=href.split('#');
-      const target=file?vscode.Uri.file(path.resolve(path.dirname(document.uri.fsPath),decodeURIComponent(file))):document.uri;
-      const opened=await vscode.workspace.openTextDocument(target);
-      const editor=await vscode.window.showTextDocument(opened);
-      if(fragment){
-       const slug=(s:string)=>s.toLowerCase().trim().replace(/[^\p{L}\p{N}_\s-]/gu,'').replace(/\s+/g,'-');
-       const wanted=decodeURIComponent(fragment);
-       for(let i=0;i<opened.lineCount;i++){
-        const heading=/^#{1,6}\s+(.+?)\s*#*\s*$/.exec(opened.lineAt(i).text);
-        if(heading && slug(heading[1])===wanted){editor.selection=new vscode.Selection(i,0,i,0);editor.revealRange(new vscode.Range(i,0,i,0));break;}
-       }
+      await openDocument(file?vscode.Uri.file(path.resolve(path.dirname(document.uri.fsPath),decodeURIComponent(file))):document.uri,fragment);
+     })().catch(error=>void vscode.window.showErrorMessage(`Не удалось открыть ссылку: ${error}`));
+     return;
+    }
+    if(message.type === 'openWiki' && typeof message.target === 'string') {
+     const target=message.target;
+     void (async()=>{
+      const [name,...rest]=target.split('#');
+      const note=name.trim(),fragment=rest.join('#');
+      if(!note){if(fragment)await openDocument(document.uri,fragment);return;}
+      const directory=path.dirname(document.uri.fsPath);
+      const direct=(candidate:string)=>vscode.Uri.file(path.resolve(directory,candidate));
+      const hasExtension=/\.[a-z][a-z0-9]*$/i.test(note);
+      const candidates=hasExtension?[note]:[`${note}.md`,note];
+      for(const candidate of candidates){
+       const file=direct(candidate);
+       try{
+        const stat=await vscode.workspace.fs.stat(file);
+        if(stat.type&vscode.FileType.File){await openDocument(file,fragment);return;}
+       }catch{/* Missing candidate — keep looking. */}
       }
+      // Nothing next to the document: match the note name anywhere in the
+      // workspace, first by relative path, then by bare file name.
+      if(vscode.workspace.workspaceFolders?.length){
+       const wanted=note.toLowerCase().replaceAll('\\','/');
+       const bySuffix=(list:readonly vscode.Uri[])=>list.find(file=>{
+        const p=file.path.toLowerCase();
+        return p.endsWith(`/${wanted}`)||p.endsWith(`/${wanted}.md`);
+       });
+       const markdown=await vscode.workspace.findFiles('**/*.md');
+       const hit=bySuffix(markdown)??(hasExtension?undefined:bySuffix(await vscode.workspace.findFiles('**/*')));
+       if(hit){await openDocument(hit,fragment);return;}
+      }
+      // Nothing anywhere: create the note next to the document right away.
+      const file=direct(hasExtension?note:`${note}.md`);
+      await vscode.workspace.fs.writeFile(file,new Uint8Array());
+      await openDocument(file,fragment);
      })().catch(error=>void vscode.window.showErrorMessage(`Не удалось открыть ссылку: ${error}`));
      return;
     }
     if(message.type !== 'edit' || typeof message.text !== 'string') return;
+    log(`${name}: правка от webview: версия правки ${message.version}, документ v${document.version}, ${message.text.length} символов`);
     queue = queue.then(async () => {
-     if(message.version !== document.version) { await send(); return; }
-     const edit = new vscode.WorkspaceEdit();
-     edit.replace(document.uri,new vscode.Range(0,0,document.lineCount,0),message.text);
-     applying = true;
-     try { await vscode.workspace.applyEdit(edit); } finally { applying = false; }
-     await web.postMessage({type:'ack',version:document.version,imageSources:imageSources(document.getText())});
-    }).catch(error => { void vscode.window.showErrorMessage(String(error)); void send(); });
+     if(message.version !== document.version) {
+      log(`${name}: РАСХОЖДЕНИЕ ВЕРСИЙ (правка v${message.version}, документ v${document.version}) — документ уйдёт в webview целиком, курсор в нём собьётся`);
+      await send(); return;
+     }
+     await applyText(message.text);
+     const started=Date.now();
+     const sources=imageSources(document.getText());
+     const ms=Date.now()-started;
+     if(ms>50)log(`${name}: разбор изображений для ack затянулся: ${ms} мс`);
+     await web.postMessage({type:'ack',version:document.version,imageSources:sources});
+    }).catch(error => { log(`${name}: ошибка применения правки: ${error}`); void vscode.window.showErrorMessage(String(error)); void send(); });
    });
-   const changes = vscode.workspace.onDidChangeTextDocument(e => {if(e.document.uri.toString()===document.uri.toString() && !applying) void send();});
+   const changes = vscode.workspace.onDidChangeTextDocument(e => {
+    if(e.document.uri.toString()!==document.uri.toString())return;
+    // Saving fires change events with no content changes; answering them with
+    // send() rebuilds the webview mid-typing and resets its cursor.
+    if(e.contentChanges.length===0)return;
+    if(applying)return;
+    if(Date.now()-lastApply<250){
+     if(document.getText()===lastAppliedText)log(`${name}: эхо собственной правки v${document.version}, текст совпадает — игнорирую`);
+     else{
+      log(`${name}: документ откатился сразу после собственной правки — восстанавливаю применённый текст`);
+      queue=queue.then(async()=>{await applyText(lastAppliedText);void send();}).catch(error=>{log(`${name}: не удалось восстановить документ: ${error}`);void send();});
+     }
+     return;
+    }
+    log(`${name}: внешнее изменение v${document.version} (причина: ${e.reason===vscode.TextDocumentChangeReason.Undo?'отмена':e.reason===vscode.TextDocumentChangeReason.Redo?'повтор':'правка'}), отправляю документ`);
+    void send();
+   });
    const fonts = vscode.workspace.onDidChangeConfiguration(e=>{
     if(!e.affectsConfiguration('editor.fontFamily') && !e.affectsConfiguration('editor.fontSize'))return;
     void web.postMessage({type:'font',...fontConfiguration()});
    });
-   panel.onDidDispose(() => {messages.dispose();changes.dispose();fonts.dispose();});
+   panel.onDidDispose(() => {log(`${name}: редактор закрыт`);messages.dispose();changes.dispose();fonts.dispose();});
   }
  },{supportsMultipleEditorsPerDocument:false}));
 }

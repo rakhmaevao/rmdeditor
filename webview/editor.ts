@@ -2,6 +2,7 @@ import {EditorState, StateEffect, StateField, Text} from '@codemirror/state';
 import {EditorView, Decoration, DecorationSet, ViewUpdate, WidgetType, keymap, lineNumbers} from '@codemirror/view';
 import {markdown} from '@codemirror/lang-markdown';
 import {syntaxTree} from '@codemirror/language';
+import type{SyntaxNode} from '@lezer/common';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
 import {SearchQuery, closeSearchPanel, findNext, findPrevious, getSearchQuery, highlightSelectionMatches, openSearchPanel, replaceAll, replaceNext, search, searchKeymap, selectMatches, setSearchQuery} from '@codemirror/search';
 import mermaid from 'mermaid';
@@ -10,18 +11,55 @@ import {marked, Tokens} from 'marked';
 import hljs from 'highlight.js';
 declare function acquireVsCodeApi(): {postMessage(value:unknown):void};
 const api=acquireVsCodeApi();
+// Diagnostics relayed to the host's RMdEditor output channel; timestamps are
+// milliseconds since webview boot.
+const booted=performance.now();
+const log=(message:string)=>api.postMessage({type:'log',text:`+${Math.round(performance.now()-booted)} мс ${message}`});
+log('webview запущен');
 mermaid.initialize({startOnLoad:false,suppressErrorRendering:true,securityLevel:'strict',theme:'base',themeVariables:{background:'#ffffff',primaryColor:'#eceff4',primaryTextColor:'#434c5e',primaryBorderColor:'#88c0d0',lineColor:'#81a1c1',secondaryColor:'#e5e9f0',tertiaryColor:'#d8dee9',fontFamily:'sans-serif'}});
 let serial=0;
+// Finished SVGs are kept by source code: the widget then appears in one
+// layout step, and a placeholder of a different height never kicks the sheet
+// when the cursor leaves the block.
+const diagramCache=new Map<string,string>();
+function rememberDiagram(code:string,svg:string){
+ diagramCache.set(code,svg);
+ while(diagramCache.size>40)diagramCache.delete(diagramCache.keys().next().value!);
+}
+function mermaidSource(raw:string){
+ const match=raw.match(/^(`{3,}|~{3,})mermaid[^\n]*\n([\s\S]*?)\n\1\s*$/);
+ return match?match[2]:null;
+}
 class Diagram extends WidgetType {
  constructor(readonly code:string,readonly pos:number){super();}
  eq(other:Diagram){return other.code===this.code && other.pos===this.pos;}
  toDOM(view:EditorView){
-  const el=document.createElement('div');el.className='diagram';el.textContent='Рисуем Mermaid…';el.title='Нажмите, чтобы редактировать Mermaid';
+  const el=document.createElement('div');el.className='diagram';el.title='Нажмите, чтобы редактировать Mermaid';
   el.onclick=()=>{view.dispatch({selection:{anchor:this.pos}});view.focus();};
-  void mermaid.render(`diagram-${serial++}`,this.code).then(({svg})=>{el.innerHTML=svg;view.requestMeasure();}).catch(()=>{el.textContent='Ошибка Mermaid — нажмите, чтобы исправить код';view.requestMeasure();});
+  const cached=diagramCache.get(this.code);
+  if(cached){el.innerHTML=cached;view.requestMeasure();return el;}
+  el.textContent='Рисуем Mermaid…';
+  const started=performance.now();
+  void mermaid.render(`diagram-${serial++}`,this.code).then(({svg})=>{rememberDiagram(this.code,svg);el.innerHTML=svg;view.requestMeasure();log(`mermaid отрисована за ${Math.round(performance.now()-started)} мс`);}).catch(()=>{el.textContent='Ошибка Mermaid — нажмите, чтобы исправить код';view.requestMeasure();log(`mermaid упала через ${Math.round(performance.now()-started)} мс`);});
   return el;
  }
  ignoreEvent(){return true;}
+}
+// While the cursor sits inside a mermaid block, its diagram is rendered in
+// advance: leaving the block then finds the picture ready and replaces the
+// source without an intermediate placeholder shifting the content twice.
+let prewarmTimer:number|undefined;
+function prewarmDiagram(view:EditorView){
+ const pos=view.state.selection.main.head;
+ for(let node:SyntaxNode|null=syntaxTree(view.state).resolveInner(pos,-1);node;node=node.parent){
+  if(node.name!=='FencedCode')continue;
+  const code=mermaidSource(view.state.doc.sliceString(node.from,node.to));
+  if(code!==null&&!diagramCache.has(code)){
+   const started=performance.now();
+   void mermaid.render(`diagram-${serial++}`,code).then(({svg})=>{rememberDiagram(code,svg);log(`диаграмма приготовлена заранее за ${Math.round(performance.now()-started)} мс`);}).catch(()=>{});
+  }
+  break;
+ }
 }
 class MarkdownBlock extends WidgetType {
  constructor(readonly raw:string,readonly pos:number){super();}
@@ -44,11 +82,15 @@ class MarkdownBlock extends WidgetType {
  }
  ignoreEvent(){return true;}
 }
+// A wiki link passes its raw note name to the extension host, which resolves
+// it against the file system; browser href normalization would mangle
+// Cyrillic names and split `#fragments` off, so no href is assigned.
 class LinkWidget extends WidgetType {
- constructor(readonly label:string,readonly href:string){super();}
- eq(other:LinkWidget){return this.label===other.label && this.href===other.href;}
- toDOM(){const a=document.createElement('a');a.textContent=this.label;a.href=this.href;a.title=this.href;
- a.onclick=e=>{e.preventDefault();api.postMessage({type:'openLink',href:this.href});};return a;}
+ constructor(readonly label:string,readonly href:string,readonly wiki=false){super();}
+ eq(other:LinkWidget){return this.label===other.label && this.href===other.href && this.wiki===other.wiki;}
+ toDOM(){const a=document.createElement('a');a.textContent=this.label;a.title=this.href;
+ if(!this.wiki)a.href=this.href;
+ a.onclick=e=>{e.preventDefault();api.postMessage(this.wiki?{type:'openWiki',target:this.href}:{type:'openLink',href:this.href});};return a;}
  ignoreEvent(){return true;}
 }
 let imageSources:Record<string,string>={};
@@ -187,7 +229,12 @@ function scanTodo(doc:Text){
  return{paragraphs,inline};
 }
 function decorate(state:EditorState):DecorationSet {
+ const started=performance.now();
  const ranges:ReturnType<Decoration['range']>[]=[];
+ // Ranges swallowed by replacement widgets and code spans/blocks: wiki syntax
+ // found there must stay literal text instead of nesting another widget.
+ const hidden:{from:number,to:number}[]=[],codeRanges:{from:number,to:number}[]=[];
+ const replaceRange=(deco:Decoration,from:number,to:number)=>{ranges.push(deco.range(from,to));hidden.push({from,to});};
  let images:Map<string,Tokens.Image>|undefined;
  const frontmatter=frontmatterEnd(state.doc);
  const active=(from:number,to:number)=>state.selection.ranges.some(r=>r.from<=to && r.to>=from);
@@ -199,7 +246,7 @@ function decorate(state:EditorState):DecorationSet {
    const token=marked.lexer(state.doc.sliceString(from,to),{gfm:true})[0];
    const link=token?.type==='paragraph'?token.tokens?.find(t=>t.type==='link'):undefined;
    if(link?.type==='link' && !active(state.doc.lineAt(from).from,state.doc.lineAt(to).to)){
-    ranges.push(Decoration.replace({widget:new LinkWidget(link.text,link.href)}).range(from,to));return false;
+    replaceRange(Decoration.replace({widget:new LinkWidget(link.text,link.href)}),from,to);return false;
    }
   }
   if(name==='URL' || name==='Autolink'){
@@ -209,7 +256,7 @@ function decorate(state:EditorState):DecorationSet {
     if(url && (name==='Autolink' || /^(https?:\/\/|www\.)/i.test(url))){
      const href=/^https?:/i.test(url)?url:`https://${url}`;
      const end=name==='Autolink'?to:from+url.length;
-     ranges.push(Decoration.replace({widget:new LinkWidget(url,href)}).range(from,end));
+     replaceRange(Decoration.replace({widget:new LinkWidget(url,href)}),from,end);
     }
    }
    return false;
@@ -223,19 +270,20 @@ function decorate(state:EditorState):DecorationSet {
     const token=images.get(state.doc.sliceString(from,to));
     if(token){
      const src=Object.hasOwn(imageSources,token.href)?imageSources[token.href]:'';
-     ranges.push(Decoration.replace({widget:new ImageWidget(token.text,src,token.title||'',from)}).range(from,to));
+     replaceRange(Decoration.replace({widget:new ImageWidget(token.text,src,token.title||'',from)}),from,to);
     }
    }
    return false;
   }
   if(name==='Table' && !active(from,to)){
-   ranges.push(Decoration.replace({widget:new MarkdownBlock(state.doc.sliceString(from,to),from),block:true}).range(from,to));return false;
+   replaceRange(Decoration.replace({widget:new MarkdownBlock(state.doc.sliceString(from,to),from),block:true}),from,to);return false;
   }
   if(name==='FencedCode' || name==='CodeBlock'){
+   codeRanges.push({from,to});
    const raw=state.doc.sliceString(from,to);
-   const match=raw.match(/^(`{3,}|~{3,})mermaid[^\n]*\n([\s\S]*?)\n\1\s*$/);
-   if(match && !active(from,to)){
-    ranges.push(Decoration.replace({widget:new Diagram(match[2],from),block:true}).range(from,to));
+   const code=mermaidSource(raw);
+   if(code!==null && !active(from,to)){
+    replaceRange(Decoration.replace({widget:new Diagram(code,from),block:true}),from,to);
     return false;
    }
    // Blocks without a renderer stay as source: line numbers and fences stay
@@ -265,13 +313,14 @@ function decorate(state:EditorState):DecorationSet {
    const line=state.doc.lineAt(from);
    if(!active(line.from,line.to) && from>=frontmatter){
     ranges.push(Decoration.line({class:'markdown-hr'}).range(line.from));
-    ranges.push(Decoration.replace({}).range(from,to));
+    replaceRange(Decoration.replace({}),from,to);
    }
    return false;
   }
   const heading=/^ATXHeading([1-6])$/.exec(name);
   if(heading) ranges.push(Decoration.line({class:`h${heading[1]}`}).range(state.doc.lineAt(from).from));
   const classes:Record<string,string>={StrongEmphasis:'strong',Emphasis:'em',InlineCode:'code',Link:'link',Blockquote:'quote',Strikethrough:'strike'};
+  if(name==='InlineCode')codeRanges.push({from,to});
   if(classes[name]) ranges.push(Decoration.mark({class:classes[name]}).range(from,to));
   if(['HeaderMark','EmphasisMark','CodeMark','QuoteMark','StrikethroughMark'].includes(name)){
    const line=state.doc.lineAt(from);
@@ -280,9 +329,29 @@ function decorate(state:EditorState):DecorationSet {
    // at the line end and must not grow).
    let end=to;
    if(name==='HeaderMark' && /^ATXHeading/.test(node.node.parent?.name||''))while(end<line.to && /[ \t]/.test(state.doc.sliceString(end,end+1)))end++;
-   if(!active(line.from,line.to)) ranges.push(Decoration.replace({}).range(from,end));
+   if(!active(line.from,line.to)) replaceRange(Decoration.replace({}),from,end);
   }
  }});
+ // Wiki links `[[target]]` / `[[target|label]]` render like links until the
+ // cursor touches their line. The raw markdown parser never produces a node
+ // for them, so they are scanned per line; `![[…]]` embeds never count.
+ const wiki=/\[\[([^\[\]\n]+)\]\]/g;
+ for(let ln=1;ln<=state.doc.lines;ln++){
+  const line=state.doc.line(ln);
+  if(line.from<frontmatter)continue;
+  wiki.lastIndex=0;
+  for(let match=wiki.exec(line.text);match;match=wiki.exec(line.text)){
+   const from=line.from+match.index,to=from+match[0].length;
+   if(match.index>0&&/[!\[]/.test(line.text[match.index-1]))continue;
+   if(codeRanges.some(r=>r.from<=from&&to<=r.to)||hidden.some(r=>r.from<to&&from<r.to))continue;
+   const content=match[1],bar=content.indexOf('|');
+   const target=(bar<0?content:content.slice(0,bar)).trim();
+   if(!target)continue;
+   const label=(bar<0?target:content.slice(bar+1).trim())||target;
+   if(active(line.from,line.to))ranges.push(Decoration.mark({class:'link'}).range(from,to));
+   else replaceRange(Decoration.replace({widget:new LinkWidget(label,target,true)}),from,to);
+  }
+ }
  const todo=scanTodo(state.doc);
  for(const match of todo.paragraphs){
   // Every paragraph line renders as its own visual line, so the band is a
@@ -295,6 +364,8 @@ function decorate(state:EditorState):DecorationSet {
   });
  }
  for(const m of todo.inline)ranges.push(Decoration.mark({class:`todo-paragraph-highlight todo-paragraph-inline todo-rule-${m.rule.id}`}).range(m.from,m.to));
+ const ms=performance.now()-started;
+ if(ms>50)log(`пересчёт оформления затянулся: ${Math.round(ms)} мс (строк: ${state.doc.lines}, декораций: ${ranges.length})`);
  return Decoration.set(ranges,true);
 }
 const live=StateField.define<DecorationSet>({
@@ -390,7 +461,13 @@ function searchPanel(view:EditorView){
    // editor does; only jump ahead when the old position no longer matches.
    const nearby=query.getCursor(view.state.doc,previous.from,Math.min(view.state.doc.length,previous.from+query.search.length)).next();
    if(!nearby.done)view.dispatch({selection:{anchor:nearby.value.from,head:nearby.value.to},scrollIntoView:true});
-   else findNext(view);
+   else{
+    // findNext re-selects the query text while the input is focused
+    // (selectSearchInput); undo that so typing keeps appending instead of
+    // replacing the whole query with the next character.
+    findNext(view);
+    if(document.activeElement===find)find.setSelectionRange(find.value.length,find.value.length);
+   }
   }
   sync();
  };
@@ -430,8 +507,15 @@ function searchPanel(view:EditorView){
   if(update.docChanged||update.selectionSet||update.transactions.some(transaction=>transaction.effects.some(effect=>effect.is(setSearchQuery))))sync();
  }};
 }
-let view:EditorView|undefined, version=0, pending=false, sent='', external=false;
-function flush(){if(!view||pending)return; const text=view.state.doc.toString();if(text===sent)return;pending=true;sent=text;api.postMessage({type:'edit',text,version});}
+let view:EditorView|undefined, version=0, pending=false, sent='', external=false, flushedAt=0;
+function flush(){
+ if(!view||pending)return;
+ const text=view.state.doc.toString();
+ if(text===sent)return;
+ pending=true;sent=text;flushedAt=performance.now();
+ log(`правка отправлена: v${version}, ${text.length} символов`);
+ api.postMessage({type:'edit',text,version});
+}
 window.addEventListener('message',({data})=>{
  if((data.type==='ack'||data.type==='document') && data.imageSources){
   imageSources=data.imageSources;
@@ -442,11 +526,19 @@ window.addEventListener('message',({data})=>{
   if(data.fontSize)document.body.style.setProperty('--rmd-font-size',`${data.fontSize}px`);
   return;
  }
- if(data.type==='ack'){version=data.version;pending=false;flush();return;}
+ if(data.type==='ack'){version=data.version;pending=false;log(`подтверждение v${data.version} за ${flushedAt?Math.round(performance.now()-flushedAt):-1} мс`);flush();return;}
  if(data.type!=='document')return;
  version=data.version;pending=false;sent=data.text;external=true;
- if(view){if(view.state.doc.toString()!==data.text)view.dispatch({changes:{from:0,to:view.state.doc.length,insert:data.text}});}
-   else view=new EditorView({parent:document.querySelector('#editor')!,state:EditorState.create({doc:data.text,extensions:[
+ if(view){
+  if(view.state.doc.toString()!==data.text){
+   const cursor=view.state.selection.main.head;
+   log(`получен документ v${data.version} с отличиями — ПОЛНАЯ замена ${data.text.length} символов, курсор был ${cursor}`);
+   view.dispatch({changes:{from:0,to:view.state.doc.length,insert:data.text}});
+   log(`курсор после полной замены: ${view.state.selection.main.head}${view.hasFocus?'':' (фокус вне редактора)'}`);
+  }else log(`получен документ v${data.version} без отличий`);
+ }
+ else{log(`получен документ v${data.version}, ${data.text.length} символов — создаю редактор`);
+   view=new EditorView({parent:document.querySelector('#editor')!,state:EditorState.create({doc:data.text,extensions:[
     markdown({extensions:[GFM]}),
     // Russian labels for the goto-line panel and search announcements.
     EditorState.phrases.of({'Go to line':'Перейти к строке','go':'Перейти','current match':'текущее совпадение','on line':'в строке','no match':'совпадений нет','replaced $ matches':'заменено совпадений: $','replaced match on line $':'заменено совпадение в строке $'}),
@@ -454,8 +546,15 @@ window.addEventListener('message',({data})=>{
     highlightSelectionMatches(),
     history(),lineNumbers(),codeNavigation,
     keymap.of([...searchKeymap,{key:'Mod-h',run:v=>{replaceShown=true;return openSearchPanel(v);}},...defaultKeymap,...historyKeymap]),
-    EditorView.lineWrapping,live,EditorView.updateListener.of(u=>{if(u.docChanged&&!external)flush();})
+    EditorView.lineWrapping,live,EditorView.updateListener.of(u=>{
+     if(u.docChanged&&!external)flush();
+     if(u.docChanged||u.selectionSet){
+      clearTimeout(prewarmTimer);
+      prewarmTimer=window.setTimeout(()=>prewarmDiagram(u.view),250);
+     }
+    })
    ]})});
+ }
  external=false;
 });
 const css=document.createElement('style');css.textContent=`
@@ -508,3 +607,8 @@ ${todoRules.map(r=>`.todo-rule-${r.id}{--todo-paragraph-bg:${r.bg};--todo-paragr
 .cm-line.todo-paragraph-highlight.todo-paragraph-end{border-radius:0 0 6px 6px}
 .cm-line.todo-paragraph-highlight.todo-paragraph-start.todo-paragraph-end{border-radius:6px}
 `;document.head.append(css);api.postMessage({type:'ready'});
+// Watchdog for freezes: a repaint gap larger than a few frames means the page
+// was blocked (layout, parsing, widget rebuilds) and the user felt a lag.
+let lastFrame=performance.now();
+const tick=()=>{const now=performance.now(),gap=now-lastFrame;lastFrame=now;if(gap>200)log(`кадр не рисовался ${Math.round(gap)} мс — интерфейс подвисал`);requestAnimationFrame(tick);};
+requestAnimationFrame(tick);

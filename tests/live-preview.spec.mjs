@@ -102,6 +102,51 @@ test('invalid Mermaid does not append error diagrams to the document',async({pag
  await expect(page.locator('svg')).toHaveCount(0);
 });
 
+test('leaving a mermaid block swaps the finished diagram in without moving the sheet',async({page})=>{
+ // Room to scroll, a block in the middle and anchor lines below it.
+ const text='Filler paragraph above the diagram.\n\n'.repeat(14)+'~~~mermaid\nflowchart TD\n  A[Start] --> B{Choice}\n  B -- no --> C[End]\n~~~\n\nFirst line below the diagram.\nSecond line below the diagram.\n';
+ await page.setViewportSize({width:1280,height:360});
+ await openEditor(page,text);
+ // Click into the block and edit its code like a user would; the prewarm
+ // render then prepares the finished SVG while the source stays on screen.
+ await page.evaluate(()=>{
+  const view=window.editorView();
+  const start=view.state.doc.toString().indexOf('~~~mermaid');
+  view.dispatch({selection:{anchor:start+4}});view.focus();
+ });
+ await expect(page.locator('.cm-line').filter({hasText:/^flowchart TD$/})).toBeVisible();
+ await page.keyboard.press('ArrowDown');
+ await page.keyboard.press('ArrowDown');
+ await page.keyboard.press('End');
+ await page.keyboard.type(' --> D[Done]');
+ await expect.poll(()=>page.evaluate(()=>window.messages.some(m=>m.type==='log'&&m.text.includes('приготовлена')))).toBe(true);
+ // Scroll so the block top and the lines below it share the viewport.
+ await page.evaluate(()=>{
+  const line=[...document.querySelectorAll('.cm-line')].find(el=>el.textContent.includes('First line below'));
+  document.scrollingElement.scrollTop+=line.getBoundingClientRect().top-260;
+ });
+ const before=await page.evaluate(()=>document.scrollingElement.scrollTop);
+ expect(before).toBeGreaterThanOrEqual(0);
+ // Record the sheet at every layout change while the cursor leaves the block.
+ await page.evaluate(()=>{
+  window.trace=[];
+  const snap=()=>window.trace.push({
+   top:Math.round(document.scrollingElement.scrollTop),
+   diagram:document.querySelector('.diagram svg')?'svg':document.querySelector('.diagram')?.textContent||'source',
+  });
+  snap();
+  new ResizeObserver(()=>snap()).observe(document.querySelector('.cm-content'));
+ });
+ await page.locator('.cm-line').filter({hasText:'First line below'}).click();
+ await expect(page.locator('.diagram svg')).toHaveCount(1);
+ await page.waitForTimeout(300);
+ const trace=await page.evaluate(()=>window.trace);
+ // The finished diagram replaces the source in one step: no placeholder of a
+ // different height in between, and the scroll offset never moves.
+ expect(trace.some(t=>t.diagram==='Рисуем Mermaid…'),JSON.stringify(trace)).toBe(false);
+ expect(trace.every(t=>t.top===before),JSON.stringify(trace)).toBe(true);
+});
+
 test('mouse edits inside an inactive code block like plain text',async({page})=>{
  await openEditor(page,'Before\n\n~~~js\nfirst\nsecond\nthird\n~~~\n\nAfter');
  const line=page.locator('.cm-line').filter({hasText:/^second$/});

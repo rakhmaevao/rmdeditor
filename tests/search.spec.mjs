@@ -28,6 +28,22 @@ test('Ctrl+F finds, counts and navigates matches like a regular editor',async({p
  await expect(page.locator('.cm-searchMatch')).toHaveCount(0);
 });
 
+test('typing a query when the cursor is not at a match keeps the whole string',async({page})=>{
+ await openEditor(page,text);
+ // Park the cursor on the space after "three": no match grows under it, so
+ // typing has to jump ahead — which must not disturb the input itself.
+ await page.evaluate(()=>{const view=window.editorView();view.focus();view.dispatch({selection:{anchor:view.state.doc.toString().indexOf('three')+5}});});
+ await page.keyboard.press('Control+f');
+ const panel=page.locator('.rmd-search');
+ const field=page.locator('.rmd-search input[main-field]');
+ await expect(field).toBeFocused();
+ await page.keyboard.type('three');
+ await expect(field).toHaveValue('three');
+ await expect(field).toBeFocused();
+ await expect(panel.locator('.rmd-count')).toHaveText('1 из 1');
+ await expect(page.locator('.cm-searchMatch')).toHaveCount(1);
+});
+
 test('case toggle and replace-all edit the document',async({page})=>{
  await openEditor(page,text);
  await page.evaluate(()=>window.editorView().focus());
