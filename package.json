@@ -2,7 +2,7 @@
   "name": "rmdeditor",
   "displayName": "RMdEditor",
   "description": "Obsidian-style Markdown live editing with Mermaid",
-  "version": "0.1.22",
+  "version": "0.1.29",
   "publisher": "local",
   "engines": {
     "vscode": "^1.95.0"
@@ -18,6 +18,12 @@
     "package": "npm run build && vsce package --allow-missing-repository"
   },
   "contributes": {
+    "commands": [
+      {
+        "command": "rmdeditor.showLog",
+        "title": "RMdEditor: показать журнал"
+      }
+    ],
     "customEditors": [
       {
         "viewType": "rmdeditor.live",

@@ -187,14 +187,14 @@ function todoInlineMatches(text:string){
  return matches;
 }
 // YAML frontmatter opens with `---` on line 1 and closes with a `---`/`...`
-// line; scanTodo skips the same block, and so must hr rendering.
-function frontmatterEnd(doc:Text){
- if(doc.line(1).text.trim()!=='---')return 0;
+// line; without a closer the whole document counts as frontmatter. scanTodo
+// skips the same block, and decorate styles it as YAML.
+function frontmatterBlock(doc:Text){if(doc.line(1).text.trim()!=='---')return null;
  for(let line=2;line<=doc.lines;line++){
   const trimmed=doc.line(line).text.trim();
-  if(trimmed==='---'||trimmed==='...')return doc.line(line).to;
+  if(trimmed==='---'||trimmed==='...')return{end:doc.line(line).to,last:line,closed:true};
  }
- return doc.length;
+ return{end:doc.length,last:doc.lines,closed:false};
 }
 function scanTodo(doc:Text){
  const paragraphs:{lineNumbers:number[],rule:TodoRule}[]=[],inline:{from:number,to:number,rule:TodoRule}[]=[];
@@ -236,10 +236,14 @@ function decorate(state:EditorState):DecorationSet {
  const hidden:{from:number,to:number}[]=[],codeRanges:{from:number,to:number}[]=[];
  const replaceRange=(deco:Decoration,from:number,to:number)=>{ranges.push(deco.range(from,to));hidden.push({from,to});};
  let images:Map<string,Tokens.Image>|undefined;
- const frontmatter=frontmatterEnd(state.doc);
+ const block=frontmatterBlock(state.doc), frontmatter=block?block.end:0;
  const active=(from:number,to:number)=>state.selection.ranges.some(r=>r.from<=to && r.to>=from);
  syntaxTree(state).iterate({enter(node){
   const {from,to,name}=node;
+  // Frontmatter is styled by its own YAML rules below; the grammar sees
+  // thematic breaks and setext underlines there, which would hide the `---`
+  // delimiters, and would widgetize links inside the fields.
+  if(to<=frontmatter)return false;
   // Single newlines stay visible line breaks (Obsidian-style): paragraph lines
   // are never joined into one visual line.
   if(name==='Link'){
@@ -308,10 +312,9 @@ function decorate(state:EditorState):DecorationSet {
    return false;
   }
   if(name==='HorizontalRule'){
-   // The line draws as a rule until the cursor enters it; frontmatter
-   // delimiters are document structure, not a rule to render.
+   // The line draws as a rule until the cursor enters it.
    const line=state.doc.lineAt(from);
-   if(!active(line.from,line.to) && from>=frontmatter){
+   if(!active(line.from,line.to)){
     ranges.push(Decoration.line({class:'markdown-hr'}).range(line.from));
     replaceRange(Decoration.replace({}),from,to);
    }
@@ -332,6 +335,22 @@ function decorate(state:EditorState):DecorationSet {
    if(!active(line.from,line.to)) replaceRange(Decoration.replace({}),from,end);
   }
  }});
+ // The frontmatter block renders as a tinted YAML card: its delimiters stay
+ // visible and each field key gets its own color, source text always remains
+ // editable as-is.
+ if(block)for(let ln=1;ln<=block.last;ln++){
+  const line=state.doc.line(ln), classes=['frontmatter-line'];
+  if(ln===1)classes.push('frontmatter-start');
+  if(ln===block.last&&block.closed)classes.push('frontmatter-end');
+  ranges.push(Decoration.line({class:classes.join(' ')}).range(line.from));
+  if(ln===1||(ln===block.last&&block.closed))ranges.push(Decoration.mark({class:'frontmatter-delimiter'}).range(line.from,line.to));
+  else{
+   // A YAML key: an indented (optionally list-marked) word followed by a
+   // colon; values, list items without a colon and `#` comments stay plain.
+   const key=/^[\t ]*(?:- )?([^\s:#][^:#]*?)(?=[ \t]*:)/.exec(line.text);
+   if(key)ranges.push(Decoration.mark({class:'frontmatter-key'}).range(line.from+key[0].length-key[1].length,line.from+key[0].length));
+  }
+ }
  // Wiki links `[[target]]` / `[[target|label]]` render like links until the
  // cursor touches their line. The raw markdown parser never produces a node
  // for them, so they are scanned per line; `![[…]]` embeds never count.
@@ -606,6 +625,14 @@ ${todoRules.map(r=>`.todo-rule-${r.id}{--todo-paragraph-bg:${r.bg};--todo-paragr
 .cm-line.todo-paragraph-highlight.todo-paragraph-start{border-radius:6px 6px 0 0}
 .cm-line.todo-paragraph-highlight.todo-paragraph-end{border-radius:0 0 6px 6px}
 .cm-line.todo-paragraph-highlight.todo-paragraph-start.todo-paragraph-end{border-radius:6px}
+/* YAML frontmatter: a faint card tint marks the block extent, the --- delimiters
+   keep their own blue like code fences, keys read as keywords. */
+.frontmatter-line{background:#f0f4f8}
+.cm-line.frontmatter-line.frontmatter-start{border-radius:6px 6px 0 0}
+.cm-line.frontmatter-line.frontmatter-end{border-radius:0 0 6px 6px}
+.cm-line.frontmatter-line.frontmatter-start.frontmatter-end{border-radius:6px}
+.frontmatter-delimiter{color:#81a1c1;font-weight:600}
+.frontmatter-key{color:#b48ead}
 `;document.head.append(css);api.postMessage({type:'ready'});
 // Watchdog for freezes: a repaint gap larger than a few frames means the page
 // was blocked (layout, parsing, widget rebuilds) and the user felt a lag.

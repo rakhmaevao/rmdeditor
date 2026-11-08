@@ -31,7 +31,7 @@ test('all thematic break markers render as rules, setext underlines do not',asyn
  await expect(page.locator('.cm-line').filter({hasText:'Subtitle'})).toHaveText('Subtitle');
 });
 
-test('frontmatter delimiters stay plain, later rules still render',async({page})=>{
+test('frontmatter delimiters do not render as rules, later rules still do',async({page})=>{
  const text='---\nTODO: meta\n---\n\n# Head\n\n---\n';
  await openEditor(page,text);
  await expect.poll(()=>page.evaluate(()=>window.previewState().parsed)).toBe(text.length);
