@@ -2,7 +2,7 @@
   "name": "rmdeditor",
   "displayName": "RMdEditor",
   "description": "Obsidian-style Markdown live editing with Mermaid",
-  "version": "0.1.29",
+  "version": "0.1.36",
   "publisher": "local",
   "engines": {
     "vscode": "^1.95.0"
@@ -22,6 +22,11 @@
       {
         "command": "rmdeditor.showLog",
         "title": "RMdEditor: показать журнал"
+      },
+      {
+        "command": "rmdeditor.insertTable2x2",
+        "title": "RMdEditor: вставить пустую таблицу 2×2",
+        "enablement": "activeCustomEditorId == 'rmdeditor.live'"
       }
     ],
     "customEditors": [
@@ -38,7 +43,17 @@
         ],
         "priority": "option"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "RMdEditor",
+      "properties": {
+        "rmdeditor.plantumlServer": {
+          "type": "string",
+          "default": "https://www.plantuml.com/plantuml",
+          "description": "Сервер PlantUML для рендеринга диаграмм (например, локальный plantuml-server)"
+        }
+      }
+    }
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.1",

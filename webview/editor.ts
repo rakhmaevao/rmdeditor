@@ -1,9 +1,9 @@
-import {EditorState, StateEffect, StateField, Text} from '@codemirror/state';
-import {EditorView, Decoration, DecorationSet, ViewUpdate, WidgetType, keymap, lineNumbers} from '@codemirror/view';
+import {EditorState, EditorSelection, StateEffect, StateField, Text, SelectionRange, countColumn, findColumn} from '@codemirror/state';
+import {EditorView, Decoration, DecorationSet, ViewUpdate, WidgetType, keymap, lineNumbers, drawSelection} from '@codemirror/view';
 import {markdown} from '@codemirror/lang-markdown';
 import {syntaxTree} from '@codemirror/language';
 import type{SyntaxNode} from '@lezer/common';
-import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
+import {defaultKeymap, history, historyKeymap, addCursorAbove, addCursorBelow} from '@codemirror/commands';
 import {SearchQuery, closeSearchPanel, findNext, findPrevious, getSearchQuery, highlightSelectionMatches, openSearchPanel, replaceAll, replaceNext, search, searchKeymap, selectMatches, setSearchQuery} from '@codemirror/search';
 import mermaid from 'mermaid';
 import {GFM} from '@lezer/markdown';
@@ -30,17 +30,60 @@ function mermaidSource(raw:string){
  const match=raw.match(/^(`{3,}|~{3,})mermaid[^\n]*\n([\s\S]*?)\n\1\s*$/);
  return match?match[2]:null;
 }
+function plantumlSource(raw:string){
+ const match=raw.match(/^(`{3,}|~{3,})(?:plantuml|puml)[^\n]*\n([\s\S]*?)\n\1\s*$/);
+ return match?match[2]:null;
+}
 class Diagram extends WidgetType {
  constructor(readonly code:string,readonly pos:number){super();}
  eq(other:Diagram){return other.code===this.code && other.pos===this.pos;}
  toDOM(view:EditorView){
   const el=document.createElement('div');el.className='diagram';el.title='Нажмите, чтобы редактировать Mermaid';
-  el.onclick=()=>{view.dispatch({selection:{anchor:this.pos}});view.focus();};
+  // Alt belongs to multi-cursor clicks: keep the widget out of the way.
+  el.onclick=e=>{if(e.altKey)return;view.dispatch({selection:{anchor:this.pos}});view.focus();};
   const cached=diagramCache.get(this.code);
   if(cached){el.innerHTML=cached;view.requestMeasure();return el;}
   el.textContent='Рисуем Mermaid…';
   const started=performance.now();
   void mermaid.render(`diagram-${serial++}`,this.code).then(({svg})=>{rememberDiagram(this.code,svg);el.innerHTML=svg;view.requestMeasure();log(`mermaid отрисована за ${Math.round(performance.now()-started)} мс`);}).catch(()=>{el.textContent='Ошибка Mermaid — нажмите, чтобы исправить код';view.requestMeasure();log(`mermaid упала через ${Math.round(performance.now()-started)} мс`);});
+  return el;
+ }
+ ignoreEvent(){return true;}
+}
+// PlantUML renders on the extension host (a configured PlantUML server): the
+// widget asks for a picture, the host answers with a data URI. Results are
+// remembered by source code — including failures — so a re-created widget
+// never re-requests the same code.
+const plantumlResults=new Map<string,string>();
+const plantumlWaiters=new Map<string,((uri:string)=>void)[]>();
+const plantumlPending=new Set<string>();
+function requestPlantuml(code:string,deliver:(uri:string)=>void){
+ const result=plantumlResults.get(code);
+ if(result!==undefined){deliver(result);return;}
+ plantumlWaiters.set(code,(plantumlWaiters.get(code)??[]).concat([deliver]));
+ if(plantumlPending.has(code))return;
+ plantumlPending.add(code);
+ api.postMessage({type:'renderPlantuml',code});
+}
+class PlantUml extends WidgetType {
+ constructor(readonly code:string,readonly pos:number){super();}
+ eq(other:PlantUml){return other.code===this.code && other.pos===this.pos;}
+ toDOM(view:EditorView){
+  const el=document.createElement('div');el.className='diagram';el.title='Нажмите, чтобы редактировать PlantUML';
+  el.onclick=e=>{if(e.altKey)return;view.dispatch({selection:{anchor:this.pos}});view.focus();};
+  const apply=(uri:string)=>{
+   plantumlResults.set(this.code,uri);plantumlPending.delete(this.code);
+   if(uri){
+    const html=`<img src="${uri.replace(/"/g,'&quot;')}" alt="Диаграмма PlantUML">`;
+    rememberDiagram(this.code,html);el.innerHTML=html;
+   }else el.textContent='Ошибка PlantUML — нажмите, чтобы исправить код';
+   view.requestMeasure();
+  };
+  const cached=diagramCache.get(this.code);
+  if(cached){el.innerHTML=cached;view.requestMeasure();return el;}
+  el.textContent='Рисуем PlantUML…';
+  const started=performance.now();
+  requestPlantuml(this.code,uri=>{log(`plantuml ${uri?'отрисована':'упала'} через ${Math.round(performance.now()-started)} мс`);apply(uri);});
   return el;
  }
  ignoreEvent(){return true;}
@@ -53,32 +96,295 @@ function prewarmDiagram(view:EditorView){
  const pos=view.state.selection.main.head;
  for(let node:SyntaxNode|null=syntaxTree(view.state).resolveInner(pos,-1);node;node=node.parent){
   if(node.name!=='FencedCode')continue;
-  const code=mermaidSource(view.state.doc.sliceString(node.from,node.to));
+  const raw=view.state.doc.sliceString(node.from,node.to);
+  const code=mermaidSource(raw);
   if(code!==null&&!diagramCache.has(code)){
    const started=performance.now();
    void mermaid.render(`diagram-${serial++}`,code).then(({svg})=>{rememberDiagram(code,svg);log(`диаграмма приготовлена заранее за ${Math.round(performance.now()-started)} мс`);}).catch(()=>{});
+   break;
   }
+  const plantuml=plantumlSource(raw);
+  if(plantuml!==null&&!plantumlResults.has(plantuml))requestPlantuml(plantuml,()=>{});
   break;
  }
 }
-class MarkdownBlock extends WidgetType {
- constructor(readonly raw:string,readonly pos:number){super();}
- eq(other:MarkdownBlock){return this.raw===other.raw && this.pos===other.pos;}
- toDOM(view:EditorView){
-  const box=document.createElement('div');box.className='rendered-block';
-  const edit=document.createElement('button');edit.textContent='Редактировать';
-  edit.onclick=e=>{e.stopPropagation();view.dispatch({selection:{anchor:this.pos}});view.focus();};
-  box.append(edit);
-  box.onclick=()=>{view.dispatch({selection:{anchor:this.pos}});view.focus();};
-  const data=marked.lexer(this.raw)[0] as Tokens.Table;
+// GFM tables render as a live spreadsheet-like widget: each cell is edited in
+// place (plain text while typing, rendered markdown at rest), keys walk the
+// grid, and the toolbar restructures rows and columns. The document keeps only
+// valid pipe-table markdown — every change is serialized back into it.
+interface TableGrid{align:(string|null)[],header:string[],rows:string[][]}
+// Parsed by hand, not via marked: its GFM tokenizer absorbs the plain-text
+// line that directly follows a table into `rows`, which would rewrite the
+// document on the first edit. Only pipe-carrying lines count as rows.
+function parseTable(raw:string):TableGrid{
+ const lines=raw.split('\n');
+ const split=(line:string)=>line.replace(/^\s*\|/,'').replace(/\|\s*$/,'').split('|').map(cell=>cell.trim().replace(/\\\|/g,'|'));
+ if(lines.length<2||!/^\s*\|?[\s:|-]+\|?[\s:|-]*$/.test(lines[1])||!/\|/.test(lines[1]))return{align:[],header:[],rows:[]};
+ const align=split(lines[1]).map(cell=>cell.startsWith(':')&&cell.endsWith(':')?'center':cell.endsWith(':')?'right':null);
+ return{align,header:split(lines[0]),rows:lines.slice(2).filter(line=>line.includes('|')).map(split)};
+}
+// GFM cells are single-line: pipes are escaped and hard newlines become spaces.
+function escapeCell(text:string){return text.replace(/\|/g,'\\|').replace(/\r?\n/g,' ');}
+function serializeTable(grid:TableGrid){
+ const line=(cells:string[])=>`| ${cells.map(escapeCell).join(' | ')} |`;
+ const separator=`| ${grid.align.map(a=>a==='center'?'---:':a==='right'?'---:':'---').join(' | ')} |`;
+ return [line(grid.header),separator,...grid.rows.map(line)].join('\n');
+}
+class TableBlock extends WidgetType {
+ raw:string;
+ private grid:TableGrid;
+ // Row 0 is the header; body row i is grid.rows[i-1]. null — nothing is edited.
+ private active:{row:number,col:number}|null=null;
+ private box:HTMLElement|null=null;
+ private tableEl:HTMLTableElement|null=null;
+ private cells:HTMLElement[][]=[];
+ private view:EditorView|null=null;
+ private addRowBtn:HTMLButtonElement|null=null;
+ private delRowBtn:HTMLButtonElement|null=null;
+ private addColBtn:HTMLButtonElement|null=null;
+ private delColBtn:HTMLButtonElement|null=null;
+ constructor(raw:string,readonly pos:number){super();this.raw=raw;this.grid=parseTable(raw);}
+ private cols(){return this.grid.header.length;}
+ // The document lines covered by the grid, read straight from the line
+ // numbers — the syntax tree can still be the pre-change one while a commit
+ // has just rewritten the lines. All widget generations share one grid
+ // object (handed over by reference), so this reflects the live table.
+ private docLines(){
+  if(!this.view)return null;
+  const count=serializeTable(this.grid).split('\n').length;
+  const first=this.view.state.doc.lineAt(this.pos);
+  if(first.number+count-1>this.view.state.doc.lines)return null;
+  const lines:string[]=[];
+  for(let i=0;i<count;i++)lines.push(this.view.state.doc.line(first.number+i).text);
+  return lines.join('\n');
+ }
+ // Grid cells are addressed with the visual row number: 0 is the header.
+ private text(row:number,col:number){return row===0?this.grid.header[col]:this.grid.rows[row-1][col];}
+ private setText(row:number,col:number,value:string){if(row===0)this.grid.header[col]=value;else this.grid.rows[row-1][col]=value;}
+ eq(other:TableBlock){
+  if(other===this)return true;
+    // CodeMirror asks the previously rendered widget (this) whether it matches
+  // the fresh decoration (other), then keeps the fresh object while reusing
+  // this widget's DOM. The DOM always mirrors this.grid (the input handler
+  // writes every keystroke there), so the grid serialization is the honest
+  // comparison — this.raw goes stale across widget generations. On a match
+  // the whole live state (grid, session, node references) is handed to the
+  // kept widget, and the caret never jumps while typing.
+  if(this.pos===other.pos && this.docLines()===serializeTable(this.grid)){
+   other.raw=this.raw;other.grid=this.grid;other.active=this.active;other.box=this.box;other.tableEl=this.tableEl;other.cells=this.cells;other.view=this.view;other.addRowBtn=this.addRowBtn;other.delRowBtn=this.delRowBtn;other.addColBtn=this.addColBtn;other.delColBtn=this.delColBtn;return true;
+  }
+  return false;
+ }
+ private cellEl(tag:string,row:number,col:number,editing=false){
+  const el=document.createElement(tag);
+  el.dataset.row=String(row);el.dataset.col=String(col);
+  el.style.textAlign=this.grid.align[col]||'left';
+  if(editing){el.contentEditable='plaintext-only';el.classList.add('table-active');el.textContent=this.text(row,col);}
+  // Inline markdown (`**bold**`, `*italic*`, `code`, …) is rendered inside
+  // each resting cell; `parseInline` escapes raw HTML, so cells stay inert.
+  else el.innerHTML=marked.parseInline(this.text(row,col)) as string;
+  el.onmousedown=e=>{
+   if(e.altKey||this.active&&this.active.row===row&&this.active.col===col)return;
+   e.preventDefault();this.beginEdit(row,col,e.clientX,e.clientY);
+  };
+  return el;
+ }
+ private buildTable(){
   const table=document.createElement('table');
   const head=document.createElement('thead'),body=document.createElement('tbody');
-  const row=(cells:Tokens.TableCell[],header:boolean)=>{
+  const headRow=document.createElement('tr');
+  this.cells=[this.grid.header.map((_,col)=>{const el=this.cellEl('th',0,col);headRow.append(el);return el;})];
+  head.append(headRow);
+  this.grid.rows.forEach((_,index)=>{
    const tr=document.createElement('tr');
-   cells.forEach((cell,index)=>{const td=document.createElement(header?'th':'td');td.textContent=cell.text;td.style.textAlign=data.align[index]||'left';tr.append(td);});return tr;
+   const row=this.cells.length;
+   this.cells.push(this.grid.header.map((_,col)=>{const el=this.cellEl('td',row,col);tr.append(el);return el;}));
+   body.append(tr);
+  });
+  table.append(head,body);
+  table.oninput=()=>{console.log('INPUT active='+JSON.stringify(this.active));if(!this.active||!this.tableEl)return;const el=this.cells[this.active.row][this.active.col];this.setText(this.active.row,this.active.col,el.textContent??'');this.commit();};
+  table.onkeydown=e=>this.onKey(e);
+  table.addEventListener('paste',e=>{
+   if(!this.active)return;
+   e.preventDefault();
+   document.execCommand('insertText',false,e.clipboardData?.getData('text/plain')??'');
+  });
+  table.addEventListener('focusout',e=>{
+   if(!this.active)return;
+   const to=e.relatedTarget as Node|null;
+   if(to&&this.tableEl?.contains(to))return;
+   this.finish();
+  });
+  return table;
+ }
+ toDOM(view:EditorView){
+  console.log('TODOM');this.view=view;
+  const box=document.createElement('div');box.className='rendered-block table-block';
+  const bar=document.createElement('div');bar.className='table-toolbar';
+  const mk=(target:HTMLButtonElement|null,keep:(b:HTMLButtonElement)=>void,text:string,title:string,run:()=>void)=>{
+   const b=document.createElement('button');b.type='button';b.textContent=text;b.title=title;
+   b.onmousedown=e=>e.preventDefault();
+   b.onclick=e=>{e.stopPropagation();run();};
+   keep(b);bar.append(b);return b;
   };
-  head.append(row(data.header,true));data.rows.forEach(cells=>body.append(row(cells,false)));table.append(head,body);box.append(table);
+  this.addRowBtn=mk(this.addRowBtn,b=>this.addRowBtn=b,'+ строка','Добавить строку ниже текущей',()=>this.structure(()=>{this.grid.rows.splice(this.active?this.active.row:0,0,new Array(this.cols()).fill(''));},this.active?{row:this.active.row+1,col:this.active.col}:{row:1,col:0}));
+  this.delRowBtn=mk(this.delRowBtn,b=>this.delRowBtn=b,'− строка','Удалить текущую строку',()=>this.structure(()=>{if(this.grid.rows.length<=1)return;const at=this.active?this.active.row-1:0;this.grid.rows.splice(at,1);},this.active?{row:Math.max(1,this.active.row-1),col:this.active.col}:{row:1,col:0}));
+  this.addColBtn=mk(this.addColBtn,b=>this.addColBtn=b,'+ столбец','Добавить столбец справа от текущего',()=>this.structure(()=>{const at=this.active?this.active.col+1:this.cols();this.grid.header.splice(at,0,'');this.grid.rows.forEach(row=>row.splice(at,0,''));this.grid.align.splice(at,0,null);},this.active?{row:this.active.row,col:this.active.col+1}:{row:1,col:0}));
+  this.delColBtn=mk(this.delColBtn,b=>this.delColBtn=b,'− столбец','Удалить текущий столбец',()=>this.structure(()=>{if(this.cols()<=1)return;const at=this.active?this.active.col:this.cols()-1;this.grid.header.splice(at,1);this.grid.rows.forEach(row=>row.splice(at,1));this.grid.align.splice(at,1);},this.active?{row:this.active.row,col:Math.max(0,this.active.col-1)}:{row:1,col:0}));
+  this.box=box;
+  this.tableEl=this.buildTable();
+  box.append(bar,this.tableEl);
+  this.syncButtons();
   return box;
+ }
+ private syncButtons(){
+  if(this.delRowBtn)this.delRowBtn.disabled=this.grid.rows.length<=1;
+  if(this.delColBtn)this.delColBtn.disabled=this.cols()<=1;
+ }
+ // Structural edits rebuild the widget DOM from the grid and put the caret
+ // back into the (adjusted) current cell. The session marker survives until
+ // commit(): the comparing widget must see an active session, or the stale
+ // raw on its side would make CodeMirror rebuild the whole table DOM.
+ private structure(mutate:()=>void,caret:{row:number,col:number}){
+  mutate();
+  if(this.active&&(this.active.row>this.grid.rows.length||this.active.col>=this.cols()))this.active=null;
+  const fresh=this.buildTable();
+  this.tableEl!.replaceWith(fresh);
+  this.tableEl=fresh;
+  this.syncButtons();
+  this.commit();
+  this.beginEdit(Math.min(caret.row,this.grid.rows.length),Math.min(caret.col,this.cols()-1));
+ }
+ private beginEdit(row:number,col:number,x?:number,y?:number){
+  this.finish();
+  row=Math.max(0,Math.min(row,this.grid.rows.length));
+  col=Math.max(0,Math.min(col,this.cols()-1));
+  this.active={row,col};
+  const el=this.cells[row][col];
+  el.contentEditable='plaintext-only';el.classList.add('table-active');
+  el.textContent=this.text(row,col);
+  el.focus();
+  const selection=getSelection();
+  const range=typeof x==='number'&&typeof y==='number'?(document as Document&{caretRangeFromPoint?(x:number,y:number):Range|null}).caretRangeFromPoint?.(x,y):null;
+  if(range&&el.contains(range.startContainer)){selection?.removeAllRanges();selection?.addRange(range);}
+  else{selection?.selectAllChildren(el);selection?.collapseToEnd();}
+ }
+ // Renders the edited cell back as markdown and drops the editing session.
+ private finish(){
+  if(!this.active)return;
+  const{row,col}=this.active;
+  const el=this.cells[row][col];
+  this.setText(row,col,el.textContent??'');
+  this.active=null;
+  el.contentEditable='false';el.classList.remove('table-active');
+  el.innerHTML=marked.parseInline(this.text(row,col)) as string;
+  el.style.textAlign=this.grid.align[col]||'left';
+  this.commit();
+ }
+ // Rewrites the table's lines in the document from the grid; the resulting
+ // re-decoration adopts this live widget, so the DOM survives.
+ private commit(){
+  if(!this.view)return;
+  const md=serializeTable(this.grid);console.log('COMMIT md='+JSON.stringify(md)+' raw='+JSON.stringify(this.raw));
+  if(md===this.raw)return;
+  this.raw=md;
+  let from=-1,to=-1;
+  syntaxTree(this.view.state).iterate({enter:node=>{
+   if(node.name==='Table'&&node.from<=this.pos&&this.pos<node.to){from=node.from;to=node.to;return false;}
+  }});
+  if(from<0)return;
+  this.view.dispatch({changes:{from,to,insert:md}});
+ }
+ private tableRange():{from:number,to:number}|null{
+  if(!this.view)return null;
+  let found:null|{from:number,to:number}=null;
+  syntaxTree(this.view.state).iterate({enter:node=>{
+   if(node.name==='Table'&&node.from<=this.pos&&this.pos<node.to){found={from:node.from,to:node.to};return false;}
+  }});
+  return found;
+ }
+ private caretOffset(){
+  const selection=getSelection();
+  if(!selection||!selection.rangeCount||!selection.isCollapsed)return null;
+  const range=selection.getRangeAt(0),el=this.active?this.cells[this.active.row][this.active.col]:null;
+  if(!el||!el.contains(range.startContainer))return null;
+  const probe=document.createRange();
+  probe.selectNodeContents(el);
+  probe.setEnd(range.endContainer,range.endOffset);
+  return probe.toString().length;
+ }
+ private setCaretOffset(el:HTMLElement,offset:number){
+  const selection=getSelection();
+  if(!selection)return;
+  selection.selectAllChildren(el);
+  selection.collapseToEnd();
+  if(offset<=0)return;
+  let rest=offset;
+  const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+  for(let node=walker.nextNode();node&&rest>0;node=walker.nextNode()){
+   const text=node.textContent!;
+   if(text.length>=rest){selection.getRangeAt(0).setEnd(node,rest);selection.getRangeAt(0).collapse(false);return;}
+   rest-=text.length;
+  }
+ }
+ private move(row:number,col:number,caret:'start'|'end'|number){
+  row=Math.max(0,Math.min(row,this.grid.rows.length));
+  col=Math.max(0,Math.min(col,this.cols()-1));
+  this.beginEdit(row,col);
+  const el=this.cells[row][col],selection=getSelection();
+  if(typeof caret==='number')this.setCaretOffset(el,caret);
+  else if(caret==='start'){selection?.selectAllChildren(el);selection?.collapseToStart();}
+  else{selection?.selectAllChildren(el);selection?.collapseToEnd();}
+ }
+ private exitToDoc(){
+  const range=this.tableRange();
+  if(range&&this.view)this.view.dispatch({selection:{anchor:range.to}});
+  this.view?.focus();
+ }
+ private onKey(event:KeyboardEvent){
+  if(!this.active)return;
+  const{row,col}=this.active;
+  const keep=this.caretOffset();
+  switch(event.key){
+   case 'Tab':
+    event.preventDefault();
+    if(event.shiftKey){
+     if(col>0)this.move(row,col-1,'end');
+     else if(row>0)this.move(row-1,this.cols()-1,'end');
+    }else if(col<this.cols()-1)this.move(row,col+1,'start');
+    else this.structure(()=>{this.grid.rows.splice(row,0,new Array(this.cols()).fill(''));},{row:row+1,col:0});
+    return;
+   case 'Enter':
+    event.preventDefault();
+    if(event.shiftKey){this.finish();this.exitToDoc();}
+    else if(row<this.grid.rows.length)this.move(row+1,col,keep??'start');
+    else this.structure(()=>{this.grid.rows.push(new Array(this.cols()).fill(''));},{row:row+1,col});
+    return;
+   case 'ArrowLeft':{
+    if(keep===0&&col>0){event.preventDefault();this.move(row,col-1,'end');}
+    return;
+   }
+   case 'ArrowRight':{
+    const length=this.cells[row][col].textContent?.length??0;
+    if(keep===length&&col<this.cols()-1){event.preventDefault();this.move(row,col+1,'start');}
+    return;
+   }
+   case 'ArrowUp':
+    event.preventDefault();
+    if(row===0){this.finish();if(this.view)this.view.dispatch({selection:{anchor:this.pos}});this.view?.focus();}
+    else this.move(row-1,col,keep??'start');
+    return;
+   case 'ArrowDown':
+    event.preventDefault();
+    if(row<this.grid.rows.length)this.move(row+1,col,keep??'start');
+    else this.structure(()=>{this.grid.rows.push(new Array(this.cols()).fill(''));},{row:row+1,col});
+    return;
+   case 'Escape':
+    event.preventDefault();
+    this.finish();
+    this.exitToDoc();
+    return;
+  }
  }
  ignoreEvent(){return true;}
 }
@@ -90,7 +396,8 @@ class LinkWidget extends WidgetType {
  eq(other:LinkWidget){return this.label===other.label && this.href===other.href && this.wiki===other.wiki;}
  toDOM(){const a=document.createElement('a');a.textContent=this.label;a.title=this.href;
  if(!this.wiki)a.href=this.href;
- a.onclick=e=>{e.preventDefault();api.postMessage(this.wiki?{type:'openWiki',target:this.href}:{type:'openLink',href:this.href});};return a;}
+ // Alt+click is reserved for planting extra cursors.
+ a.onclick=e=>{if(e.altKey){e.preventDefault();return;}e.preventDefault();api.postMessage(this.wiki?{type:'openWiki',target:this.href}:{type:'openLink',href:this.href});};return a;}
  ignoreEvent(){return true;}
 }
 let imageSources:Record<string,string>={};
@@ -102,7 +409,7 @@ class ImageWidget extends WidgetType {
   const box=document.createElement('span');box.className='markdown-image';
   box.title=this.title||'Нажмите, чтобы редактировать изображение';
   const edit=()=>{view.dispatch({selection:{anchor:this.pos}});view.focus();};
-  box.onclick=edit;
+  box.onclick=e=>{if(!e.altKey)edit();};
   const unavailable=()=>{box.classList.add('image-unavailable');box.textContent=`Не удалось загрузить изображение${this.alt?`: ${this.alt}`:''}`;view.requestMeasure();};
   if(this.src){
    const img=document.createElement('img');img.alt=this.alt;
@@ -279,8 +586,10 @@ function decorate(state:EditorState):DecorationSet {
    }
    return false;
   }
-  if(name==='Table' && !active(from,to)){
-   replaceRange(Decoration.replace({widget:new MarkdownBlock(state.doc.sliceString(from,to),from),block:true}),from,to);return false;
+  if(name==='Table'){
+   // Tables are edited in place inside the widget, so unlike every other
+   // block they never fall back to their raw source under the cursor.
+   replaceRange(Decoration.replace({widget:new TableBlock(state.doc.sliceString(from,to),from),block:true}),from,to);return false;
   }
   if(name==='FencedCode' || name==='CodeBlock'){
    codeRanges.push({from,to});
@@ -288,6 +597,11 @@ function decorate(state:EditorState):DecorationSet {
    const code=mermaidSource(raw);
    if(code!==null && !active(from,to)){
     replaceRange(Decoration.replace({widget:new Diagram(code,from),block:true}),from,to);
+    return false;
+   }
+   const puml=plantumlSource(raw);
+   if(puml!==null && !active(from,to)){
+    replaceRange(Decoration.replace({widget:new PlantUml(puml,from),block:true}),from,to);
     return false;
    }
    // Blocks without a renderer stay as source: line numbers and fences stay
@@ -396,25 +710,83 @@ const live=StateField.define<DecorationSet>({
  provide:f=>EditorView.decorations.from(f),
 });
 // Resolve vertical movement in source coordinates before replacement widgets can
-// make CodeMirror skip an entire fenced block.
+// make CodeMirror skip an entire fenced block. Every cursor crosses the block on
+// its own; with Shift the move extends each range instead of replacing it.
 function moveThroughCode(view:EditorView, direction:number, extend=false):boolean {
- const {state}=view, selection=state.selection.main;
- const line=state.doc.lineAt(selection.head), number=line.number+direction;
- if(number<1 || number>state.doc.lines)return false;
- const target=state.doc.line(number);
+ const {state}=view;
  let touchesCode=false;
- syntaxTree(state).iterate({from:Math.min(line.from,target.from),to:Math.max(line.to,target.to),enter(node){
-  if(node.name==='FencedCode' || node.name==='CodeBlock') {touchesCode=true;return false;}
- }});
+ for(const range of state.selection.ranges){
+  const line=state.doc.lineAt(range.head), number=line.number+direction;
+  if(number<1 || number>state.doc.lines)continue;
+  const target=state.doc.line(number);
+  syntaxTree(state).iterate({from:Math.min(line.from,target.from),to:Math.max(line.to,target.to),enter(node){
+   if(node.name==='FencedCode' || node.name==='CodeBlock'){touchesCode=true;return false;}
+  }});
+ }
  if(!touchesCode)return false;
- const head=target.from+Math.min(selection.head-line.from,target.length);
- view.dispatch({selection:{anchor:extend?selection.anchor:head,head},scrollIntoView:true});
+ const ranges=state.selection.ranges.map(range=>{
+  const line=state.doc.lineAt(range.head), number=line.number+direction;
+  if(number<1 || number>state.doc.lines)return range;
+  const target=state.doc.line(number);
+  const head=target.from+Math.min(range.head-line.from,target.length);
+  return extend?EditorSelection.range(range.anchor,head):EditorSelection.cursor(head);
+ });
+ view.dispatch({selection:EditorSelection.create(ranges,state.selection.mainIndex),scrollIntoView:true});
  return true;
 }
 const codeNavigation=keymap.of([
  {key:'ArrowUp',run:view=>moveThroughCode(view,-1),shift:view=>moveThroughCode(view,-1,true)},
  {key:'ArrowDown',run:view=>moveThroughCode(view,1),shift:view=>moveThroughCode(view,1,true)},
 ]);
+// Ctrl+Shift+ArrowUp/Down grows the cursor column like in the regular editor
+// (Ctrl+Alt stays bound by the default keymap); Escape folds everything back
+// to one cursor.
+const multiCursorKeys=keymap.of([
+ {key:'Mod-Shift-ArrowUp',run:addCursorAbove},
+ {key:'Mod-Shift-ArrowDown',run:addCursorBelow},
+]);
+// Alt+click plants an extra cursor and Alt+drag selects a column — one range
+// per line between the press point and the pointer. This mirrors VS Code with
+// Alt as the multi-cursor modifier; the rectangle math (tab-aware via
+// findColumn) is ported from @codemirror/view's own column selection so tab
+// stops line up the same way.
+function pointerPos(view:EditorView,event:{clientX:number,clientY:number}){
+ const offset=view.posAtCoords({x:event.clientX,y:event.clientY},false);
+ const line=view.state.doc.lineAt(offset),off=offset-line.from;
+ const ref=off===line.length?view.coordsAtPos(view.viewport.from):null;
+ const col=ref?Math.round(Math.abs((ref.left-event.clientX)/view.defaultCharacterWidth)):countColumn(line.text,view.state.tabSize,off);
+ return{line:line.number,col,off};
+}
+function rectangleRanges(state:EditorState,a:{line:number,col:number,off:number},b:{line:number,col:number,off:number}){
+ const startLine=Math.min(a.line,b.line),endLine=Math.max(a.line,b.line);
+ const startCol=Math.min(a.col,b.col),endCol=Math.max(a.col,b.col);
+ const ranges:SelectionRange[]=[];
+ for(let i=startLine;i<=endLine;i++){
+  const line=state.doc.line(i);
+  const start=findColumn(line.text,startCol,state.tabSize,true);
+  if(start<0)ranges.push(EditorSelection.cursor(line.to));
+  else ranges.push(EditorSelection.range(line.from+start,line.from+findColumn(line.text,endCol,state.tabSize)));
+ }
+ return ranges;
+}
+const altSelectionStyle=EditorView.mouseSelectionStyle.of((view,event:MouseEvent)=>{
+ if(!(event.altKey&&event.button===0)||event.shiftKey||event.ctrlKey||event.metaKey)return null;
+ let start=pointerPos(view,event),startSel=view.state.selection;
+ return{
+  update(update:ViewUpdate){
+   if(update.docChanged){
+    const line=update.state.doc.lineAt(update.changes.mapPos(update.startState.doc.line(start.line).from));
+    start={line:line.number,col:start.col,off:Math.min(start.off,line.length)};
+    startSel=startSel.map(update.changes);
+   }
+  },
+  get(event,extend,multiple){
+   const ranges=rectangleRanges(view.state,start,pointerPos(view,event));
+   if(!ranges.length)return startSel;
+   return multiple?EditorSelection.create(ranges.concat(startSel.ranges)):EditorSelection.create(ranges);
+  }
+ };
+});
 // Floating find/replace widget styled after the regular editor. The panel
 // handles its own keys because CodeMirror keymaps only receive contentDOM
 // events, never events from panel inputs.
@@ -536,9 +908,26 @@ function flush(){
  api.postMessage({type:'edit',text,version});
 }
 window.addEventListener('message',({data})=>{
+ if(data.type==='plantuml'&&typeof data.code==='string'){
+  const uri=typeof data.uri==='string'?data.uri:'';
+  plantumlResults.set(data.code,uri);plantumlPending.delete(data.code);
+  for(const deliver of plantumlWaiters.get(data.code)??[])deliver(uri);
+  plantumlWaiters.delete(data.code);
+  return;
+ }
  if((data.type==='ack'||data.type==='document') && data.imageSources){
   imageSources=data.imageSources;
   if(view)view.dispatch({effects:imagesChanged.of()});
+ }
+ if(data.type==='insertTable'){
+  if(!view)return;
+  const pos=view.state.selection.main.head;
+  // A table needs a blank line before it; at a non-empty line, add one.
+  const prefix=view.state.doc.lineAt(pos).text.length?'\n':'';
+  const md=`${prefix}| | |\n| --- | --- |\n| | |\n`;
+  view.dispatch({changes:{from:pos,insert:md},selection:{anchor:pos+prefix.length+2},scrollIntoView:true});
+  view.focus();
+  return;
  }
  if(data.type==='font'){
   if(data.fontFamily)document.body.style.setProperty('--rmd-font-family',String(data.fontFamily));
@@ -558,12 +947,20 @@ window.addEventListener('message',({data})=>{
  }
  else{log(`получен документ v${data.version}, ${data.text.length} символов — создаю редактор`);
    view=new EditorView({parent:document.querySelector('#editor')!,state:EditorState.create({doc:data.text,extensions:[
+    // Multiple selections collapse back to one range unless the facet is on.
+    EditorState.allowMultipleSelections.of(true),
     markdown({extensions:[GFM]}),
     // Russian labels for the goto-line panel and search announcements.
     EditorState.phrases.of({'Go to line':'Перейти к строке','go':'Перейти','current match':'текущее совпадение','on line':'в строке','no match':'совпадений нет','replaced $ matches':'заменено совпадений: $','replaced match on line $':'заменено совпадение в строке $'}),
     search({top:true,createPanel:searchPanel}),
+    // Drawn selections render every range as a background strip: the browser
+    // paints only one native selection range, so secondary ones would be
+    // invisible, and the cursor layer draws a caret per cursor.
+    drawSelection(),
     highlightSelectionMatches(),
-    history(),lineNumbers(),codeNavigation,
+    history(),lineNumbers(),codeNavigation,multiCursorKeys,
+    EditorView.clickAddsSelectionRange.of(event=>event.altKey&&event.button===0&&!event.shiftKey),
+    altSelectionStyle,
     keymap.of([...searchKeymap,{key:'Mod-h',run:v=>{replaceShown=true;return openSearchPanel(v);}},...defaultKeymap,...historyKeymap]),
     EditorView.lineWrapping,live,EditorView.updateListener.of(u=>{
      if(u.docChanged&&!external)flush();
@@ -586,16 +983,16 @@ const css=document.createElement('style');css.textContent=`
 .hljs-comment,.hljs-quote{color:#7b879b;font-style:italic}
 .hljs-meta,.hljs-deletion{color:#bf616a}
 .hljs-subst,.hljs-params{color:#434c5e}
-.rendered-block{overflow:auto;background:#eceff4;border-radius:6px;padding:24px 12px}.rendered-block button{float:right;border:1px solid #d8dee9;border-radius:4px;background:white;color:#434c5e;cursor:pointer;padding:4px 8px}.code-source{font-family:monospace;font-size:0.9em}.code-fence{color:#81a1c1}.rendered-block table{border-collapse:collapse;table-layout:fixed;width:100%;margin-top:36px;background:white}.rendered-block th,.rendered-block td{border:1px solid #d8dee9;padding:8px 12px;white-space:normal;overflow-wrap:anywhere}.rendered-block th{background:#e5e9f0}.rendered-block tr:nth-child(even){background:#f6f8fa}a{color:#d08770;cursor:pointer;text-decoration:underline}
+.rendered-block{overflow:auto;background:#eceff4;border-radius:6px;padding:24px 12px}.rendered-block button{float:right;border:1px solid #d8dee9;border-radius:4px;background:white;color:#434c5e;cursor:pointer;padding:4px 8px}.code-source{font-family:monospace;font-size:0.9em}.code-fence{color:#81a1c1}.rendered-block table{border-collapse:collapse;table-layout:fixed;width:100%;margin-top:6px;background:white}.rendered-block th,.rendered-block td{border:1px solid #d8dee9;padding:8px 12px;white-space:normal;overflow-wrap:anywhere}.rendered-block th{background:#e5e9f0}.rendered-block tr:nth-child(even){background:#f6f8fa}a{color:#d08770;cursor:pointer;text-decoration:underline}
 body{color-scheme:light;margin:0;background:#ffffff;color:#434c5e;font-family:var(--rmd-font-family,system-ui,sans-serif);font-size:var(--rmd-font-size,18px);line-height:1.5} .cm-editor{min-height:100vh}.cm-editor.cm-focused{outline:none}.cm-scroller{font-family:inherit!important}/* The id raises specificity above the base theme, whose "&light .cm-gutters"
    rule (background strip, gray border, default color) would otherwise win. */
-#editor .cm-gutters{background:transparent;border-right:none;color:#9aa0aa;padding:0 8px 0 6px}.cm-content{box-sizing:border-box;min-width:0;width:100%;padding:40px 24px 180px!important;caret-color:#434c5e}.cm-line{padding:0}.cm-selectionBackground,::selection{background:rgba(191,97,106,0.6)!important}.cm-cursor{border-left-color:#434c5e!important}
-.h1{font-size:1.5em;color:#bf616a}.h2{font-size:1.4em;color:#ebcb8b}.h3{font-size:1.3em;color:#a3be8c}.h4{font-size:1.2em;color:#b48ead}.h5{font-size:1.1em;color:#8fbcbb}.h6{font-size:1em;color:#81a1c1}.h1,.h2,.h3,.h4,.h5,.h6{font-weight:650;padding-top:16px!important}.strong{font-weight:700;color:#a3be8c}.em{font-style:italic;color:#a3be8c}.code{background:#eceff4;color:#88c0d0;font-family:monospace}.link{color:#d08770}.quote{color:#434c5e;border-left:3px solid #88c0d0;padding-left:12px}.strike{text-decoration:line-through}/* The hidden source leaves the line empty, so its own box height centers
+#editor .cm-gutters{background:transparent;border-right:none;color:#9aa0aa;padding:0 8px 0 6px}.cm-content{box-sizing:border-box;min-width:0;width:100%;padding:40px 24px 180px!important;caret-color:#434c5e}.cm-line{padding:0}.cm-selectionBackground,::selection{background:rgba(191,97,106,0.75)!important}.cm-cursor{border-left-color:#434c5e!important}
+.h1{font-size:1.5em;color:#bf616a}.h2{font-size:1.4em;color:#ebcb8b}.h3{font-size:1.3em;color:#a3be8c}.h4{font-size:1.2em;color:#b48ead}.h5{font-size:1.1em;color:#8fbcbb}.h6{font-size:1em;color:#81a1c1}.h1,.h2,.h3,.h4,.h5,.h6{font-weight:650;padding-top:16px!important}.strong{font-weight:700;color:#a3be8c}.em{font-style:italic;color:#a3be8c}.code{background:#eceff4;color:#88c0d0;font-family:monospace}.link{color:#d08770}.quote{color:#434c5e;border-left:3px solid #88c0d0;padding-left:12px;-webkit-box-decoration-break:clone;box-decoration-break:clone}.strike{text-decoration:line-through}/* The hidden source leaves the line empty, so its own box height centers
    the rule between the surrounding paragraphs. */
 .markdown-hr{padding:10px 0!important;border-bottom:2px solid #d8dee9}/* Block widgets must carry their spacing as padding, not margin: CodeMirror
    measures widget boxes with getBoundingClientRect, which ignores margins and
    would shift every click below the widget to lower lines. */
-.diagram{cursor:pointer;text-align:center;padding:36px 24px;background:#eceff4;border-radius:8px}.diagram svg{max-width:100%;height:auto}
+.diagram{cursor:pointer;text-align:center;padding:36px 24px;background:#eceff4;border-radius:8px}.diagram svg,.diagram img{max-width:100%;height:auto}
 /* Search widget: floats over the content like the regular editor's find bar.
    The workbench UI font is set explicitly so editor.fontFamily does not leak in. */
 .cm-panels.cm-panels-top{position:fixed;top:10px;right:22px;left:auto;z-index:30;background:#ffffff;border:1px solid #d8dee9;border-radius:6px;box-shadow:0 6px 24px rgba(46,52,64,.16);padding:6px 8px;color:#434c5e;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Ubuntu','Droid Sans','Helvetica Neue',Arial,sans-serif;font-size:13px}
@@ -627,12 +1024,22 @@ ${todoRules.map(r=>`.todo-rule-${r.id}{--todo-paragraph-bg:${r.bg};--todo-paragr
 .cm-line.todo-paragraph-highlight.todo-paragraph-start.todo-paragraph-end{border-radius:6px}
 /* YAML frontmatter: a faint card tint marks the block extent, the --- delimiters
    keep their own blue like code fences, keys read as keywords. */
-.frontmatter-line{background:#f0f4f8}
+/* Translucent so the selection layer (z-index -1, under the content) shows through; over white this still equals #f0f4f8. */
+.frontmatter-line{background:rgba(235,240,246,0.75)}
 .cm-line.frontmatter-line.frontmatter-start{border-radius:6px 6px 0 0}
 .cm-line.frontmatter-line.frontmatter-end{border-radius:0 0 6px 6px}
 .cm-line.frontmatter-line.frontmatter-start.frontmatter-end{border-radius:6px}
 .frontmatter-delimiter{color:#81a1c1;font-weight:600}
 .frontmatter-key{color:#b48ead}
+/* Inline table editor: a floating structure toolbar shows itself on hover or
+   while the table is being edited; the active cell gets a focus ring. */
+.table-block{position:relative}
+.table-toolbar{position:absolute;top:6px;left:12px;z-index:5;display:flex;gap:2px;background:rgba(255,255,255,.92);border:1px solid #d8dee9;border-radius:4px;padding:2px;opacity:0;transition:opacity .12s}
+.table-block:hover .table-toolbar,.table-block:focus-within .table-toolbar{opacity:1}
+.table-toolbar button{float:none;font:inherit;font-size:12px;line-height:1;padding:4px 7px;border:1px solid transparent;background:transparent;color:#4c566a;cursor:pointer;border-radius:3px}
+.table-toolbar button:hover{background:#e5e9f0;color:#434c5e}
+.table-toolbar button:disabled{opacity:.4;cursor:default;background:transparent}
+.table-cell.table-active{outline:2px solid #88c0d0;outline-offset:-2px;background:#ffffff;cursor:text}
 `;document.head.append(css);api.postMessage({type:'ready'});
 // Watchdog for freezes: a repaint gap larger than a few frames means the page
 // was blocked (layout, parsing, widget rebuilds) and the user felt a lag.

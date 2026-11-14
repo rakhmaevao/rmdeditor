@@ -1,7 +1,18 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
+import {deflateRawSync} from 'node:zlib';
 import {marked} from 'marked';
+// PlantUML text encoding: raw-deflated source, then base64 with the
+// diagram-URL alphabet (`-` for 62, `_` for 63).
+const plantumlAlphabet='0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_';
+function plantumlEncode(text:string){
+ const bytes=deflateRawSync(Buffer.from(text,'utf8'));
+ let out='',buffer=0,bits=0;
+ for(const byte of bytes){buffer=(buffer<<8)|byte;bits+=8;while(bits>=6){bits-=6;out+=plantumlAlphabet[(buffer>>bits)&63];}}
+ if(bits>0)out+=plantumlAlphabet[(buffer<<(6-bits))&63];
+ return out;
+}
 export function activate(context: vscode.ExtensionContext) {
  // Diagnostics for editor lag and cursor jumps live in the "RMdEditor" output
  // channel (Developer: Toggle Output / command rmdeditor.showLog).
@@ -9,6 +20,10 @@ export function activate(context: vscode.ExtensionContext) {
  const stamp=()=>{const now=new Date();return `${now.toLocaleTimeString('ru-RU',{hour12:false})}.${String(now.getMilliseconds()).padStart(3,'0')}`;};
  const log=(message:string)=>channel.appendLine(`[${stamp()}] ${message}`);
  context.subscriptions.push(channel,vscode.commands.registerCommand('rmdeditor.showLog',()=>channel.show(true)));
+ // The palette command targets the custom editor that resolved last and is
+ // still open; the webview inserts an empty 2×2 pipe table at the cursor.
+ let activeWeb:vscode.Webview|null=null;
+ context.subscriptions.push(vscode.commands.registerCommand('rmdeditor.insertTable2x2',()=>{if(activeWeb)void activeWeb.postMessage({type:'insertTable'});}));
  log('расширение активировано');
  context.subscriptions.push(vscode.window.registerCustomEditorProvider('rmdeditor.live', {
   async resolveCustomTextEditor(document, panel) {
@@ -84,8 +99,33 @@ export function activate(context: vscode.ExtensionContext) {
      log(`${name}: документ заменён целиком за ${Date.now()-started} мс, теперь v${document.version}`);
     } finally { applying = false; }
    };
+   // Rendered PlantUML pictures are cached per editor by source code; a
+   // failed fetch is not cached, so a retry happens on the next request.
+   const plantumlCache=new Map<string,string>();
    const messages = web.onDidReceiveMessage(message => {
     if(message.type === 'log' && typeof message.text === 'string') { channel.appendLine(`[${stamp()}] [webview] ${message.text}`); return; }
+    if(message.type === 'renderPlantuml' && typeof message.code === 'string') {
+     const code=message.code;
+     const cached=plantumlCache.get(code);
+     if(cached!==undefined){void web.postMessage({type:'plantuml',code,uri:cached});return;}
+     const started=Date.now();
+     void (async()=>{
+      const server=String(vscode.workspace.getConfiguration('rmdeditor').get('plantumlServer')||'https://www.plantuml.com/plantuml').replace(/\/+$/,'');
+      const response=await fetch(`${server}/svg/${plantumlEncode(code)}`);
+      if(!response.ok)throw new Error(`сервер вернул ${response.status}`);
+      const body=Buffer.from(await response.arrayBuffer());
+      if(!body.length)throw new Error('сервер вернул пустой ответ');
+      const uri=`data:image/svg+xml;base64,${body.toString('base64')}`;
+      plantumlCache.set(code,uri);
+      while(plantumlCache.size>40)plantumlCache.delete(plantumlCache.keys().next().value!);
+      log(`${name}: plantuml отрисована сервером за ${Date.now()-started} мс`);
+      await web.postMessage({type:'plantuml',code,uri});
+     })().catch(error=>{
+      log(`${name}: plantuml не удалось за ${Date.now()-started} мс: ${error}`);
+      void web.postMessage({type:'plantuml',code,uri:''});
+     });
+     return;
+    }
     if(message.type === 'ready') { log(`${name}: webview готов — отправляю документ`); void send(); return; }
     if(message.type === 'openLink' && typeof message.href === 'string') {
      const href=message.href;
@@ -169,7 +209,8 @@ export function activate(context: vscode.ExtensionContext) {
     if(!e.affectsConfiguration('editor.fontFamily') && !e.affectsConfiguration('editor.fontSize'))return;
     void web.postMessage({type:'font',...fontConfiguration()});
    });
-   panel.onDidDispose(() => {log(`${name}: редактор закрыт`);messages.dispose();changes.dispose();fonts.dispose();});
+   activeWeb=web;
+   panel.onDidDispose(() => {log(`${name}: редактор закрыт`);if(activeWeb===web)activeWeb=null;messages.dispose();changes.dispose();fonts.dispose();});
   }
  },{supportsMultipleEditorsPerDocument:false}));
 }

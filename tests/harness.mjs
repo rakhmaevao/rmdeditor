@@ -24,15 +24,18 @@ const bundle=await build({
 });
 const script=bundle.outputFiles[0].text;
 
-export async function openEditor(page,text,imageSources={}){
+export async function openEditor(page,text,imageSources={},respond){
  await page.setContent('<div id="editor"></div>');
- await page.evaluate(({text,imageSources})=>{
+ await page.evaluate(({text,imageSources,respond})=>{
   window.messages=[];
+  const source=respond?`(${respond})`:null;
+  const handler=source?eval(source):null;
   window.acquireVsCodeApi=()=>({postMessage(message){
    window.messages.push(message);
+   if(handler)handler(message,reply=>window.postMessage(reply,'*'));
    if(message.type==='ready') window.postMessage({type:'document',text,version:1,imageSources},'*');
   }});
- },{text,imageSources});
+ },{text,imageSources,respond:respond?respond.toString():null});
  await page.addScriptTag({content:script});
  await expect(page.locator('.cm-editor')).toHaveCount(1);
 }
