@@ -2,7 +2,7 @@
   "name": "rmdeditor",
   "displayName": "RMdEditor",
   "description": "Obsidian-style Markdown live editing with Mermaid",
-  "version": "0.1.36",
+  "version": "0.1.37",
   "publisher": "local",
   "engines": {
     "vscode": "^1.95.0"
