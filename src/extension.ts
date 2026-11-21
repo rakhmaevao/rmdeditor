@@ -23,6 +23,26 @@ export function activate(context: vscode.ExtensionContext) {
  // The palette command targets the custom editor that resolved last and is
  // still open; the webview inserts an empty 2×2 pipe table at the cursor.
  let activeWeb:vscode.Webview|null=null;
+ // Webviews by document, so commands target the editor that is actually
+ // active — with several documents open, activeWeb alone would not do.
+ const webviews=new Map<string,vscode.Webview>();
+ // Ctrl+V with focus somewhere in the workbench (not inside the webview)
+ // reaches VS Code's keybinding system, which cannot paste into a custom
+ // editor. The command reads the clipboard itself and hands the text to the
+ // active editor's webview; with focus inside the webview the key never gets
+ // here, so the webview's own paste path is not doubled.
+ context.subscriptions.push(vscode.commands.registerCommand('rmdeditor.paste',()=>{
+  const tab=vscode.window.tabGroups.activeTabGroup.activeTab;
+  const input=tab&&tab.input instanceof vscode.TabInputCustom&&tab.input.viewType==='rmdeditor.live'?tab.input:undefined;
+  const uri=input?.uri?.toString();
+  const target=(uri?webviews.get(uri):undefined)??activeWeb;
+  if(!target)return;
+  void (async()=>{
+   let text='';
+   try { text = await vscode.env.clipboard.readText(); } catch { /* nothing to paste */ }
+   if(text)target.postMessage({type:'clipboard',requestId:-1,text});
+  })();
+ }));
  context.subscriptions.push(vscode.commands.registerCommand('rmdeditor.insertTable2x2',()=>{if(activeWeb)void activeWeb.postMessage({type:'insertTable'});}));
  log('расширение активировано');
  context.subscriptions.push(vscode.window.registerCustomEditorProvider('rmdeditor.live', {
@@ -104,6 +124,17 @@ export function activate(context: vscode.ExtensionContext) {
    const plantumlCache=new Map<string,string>();
    const messages = web.onDidReceiveMessage(message => {
     if(message.type === 'log' && typeof message.text === 'string') { channel.appendLine(`[${stamp()}] [webview] ${message.text}`); return; }
+    // The webview's own paste event could not read the system clipboard
+    // (dictation tools under Wayland): the host reads it instead.
+    if(message.type === 'readClipboard' && typeof message.requestId === 'number') {
+     const requestId = message.requestId;
+     void (async()=>{
+      let text = '';
+      try { text = await vscode.env.clipboard.readText(); } catch { /* keep the empty answer */ }
+      web.postMessage({type:'clipboard', requestId, text});
+     })();
+     return;
+    }
     if(message.type === 'renderPlantuml' && typeof message.code === 'string') {
      const code=message.code;
      const cached=plantumlCache.get(code);
@@ -210,7 +241,8 @@ export function activate(context: vscode.ExtensionContext) {
     void web.postMessage({type:'font',...fontConfiguration()});
    });
    activeWeb=web;
-   panel.onDidDispose(() => {log(`${name}: редактор закрыт`);if(activeWeb===web)activeWeb=null;messages.dispose();changes.dispose();fonts.dispose();});
+   webviews.set(document.uri.toString(),web);
+   panel.onDidDispose(() => {log(`${name}: редактор закрыт`);if(activeWeb===web)activeWeb=null;webviews.delete(document.uri.toString());messages.dispose();changes.dispose();fonts.dispose();});
   }
  },{supportsMultipleEditorsPerDocument:false}));
 }

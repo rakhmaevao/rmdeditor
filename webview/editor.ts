@@ -899,6 +899,63 @@ function searchPanel(view:EditorView){
  }};
 }
 let view:EditorView|undefined, version=0, pending=false, sent='', external=false, flushedAt=0;
+// Native pasting relies on the browser's paste event, which reads the system
+// clipboard. When another program (dictation, a clipboard manager) writes the
+// clipboard and injects Ctrl+V, VS Code under Wayland can deliver the keydown
+// but never fire the paste event — or fire it with an empty payload. The
+// fallback notices that and asks the extension host, whose clipboard read
+// always works, for the text.
+let pasteTimer=0, pasteRequest=0, lastNativePasteAt=0;
+let lastFallbackPaste={text:'',at:0};
+// Dictation apps swap the clipboard in for the paste and restore the previous
+// content right after (Handy: text set 200 ms before Ctrl+V, restored 60 ms
+// after it). The fallback therefore asks the host for the clipboard on the
+// very next tick — waiting even 100 ms would already read the restored text.
+const PASTE_FALLBACK_MS=0, NATIVE_PASTE_GUARD_MS=750;
+const clearPasteTimer=()=>{if(pasteTimer){clearTimeout(pasteTimer);pasteTimer=0;}};
+const requestHostClipboard=()=>{
+ clearPasteTimer();
+ const requestId=++pasteRequest;
+ log('нативная вставка не пришла — запрашиваю буфер у хоста');
+ api.postMessage({type:'readClipboard',requestId});
+};
+// Route the text to whatever the user was editing: a table cell or a search
+// input takes the text directly, anything else lands at the CodeMirror cursor.
+const insertPastedText=(text:string)=>{
+ if(!text)return;
+ const el=document.activeElement;
+ if(el instanceof HTMLElement && (el.closest('.table-block')||el.tagName==='INPUT'||(el.isContentEditable&&!view?.contentDOM.contains(el))))
+  document.execCommand('insertText',false,text);
+ else if(view){
+  view.dispatch({...view.state.replaceSelection(text),scrollIntoView:true});
+  view.focus();
+ }
+ lastFallbackPaste={text,at:performance.now()};
+};
+window.addEventListener('keydown',event=>{
+ // VS Code's webview pre-script preventDefaults Ctrl+V (desktop Electron)
+ // and re-pastes through a host relay; injected keys also arrive with a
+ // garbage `code` but a correct `key`. Do not filter on defaultPrevented
+ // or code — the fallback must arm whatever happens next.
+ if(!(event.ctrlKey||event.metaKey)||event.altKey||event.shiftKey)return;
+ if(event.key!=='v'&&event.key!=='V'&&event.code!=='KeyV')return;
+ clearPasteTimer();
+ pasteTimer=window.setTimeout(()=>{pasteTimer=0;requestHostClipboard();},PASTE_FALLBACK_MS);
+},true);
+window.addEventListener('paste',event=>{
+ const data=event.clipboardData?.getData('text/plain')??'';
+ // A native paste right after a fallback insert is the same physical
+ // keypress echoing through VS Code's relay — and that relay may read the
+ // clipboard after the dictation app already restored it. Swallow anything
+ // within the guard window so the text is not inserted (or re-inserted
+ // stale) twice.
+ if(performance.now()-lastFallbackPaste.at<NATIVE_PASTE_GUARD_MS){
+  event.preventDefault();event.stopPropagation();clearPasteTimer();return;
+ }
+ clearPasteTimer();
+ if(!data){event.preventDefault();requestHostClipboard();return;}
+ lastNativePasteAt=performance.now();
+},true);
 function flush(){
  if(!view||pending)return;
  const text=view.state.doc.toString();
@@ -908,6 +965,20 @@ function flush(){
  api.postMessage({type:'edit',text,version});
 }
 window.addEventListener('message',({data})=>{
+ if(data.type==='clipboard'){
+  if(typeof data.text==='string'&&(data.requestId===pasteRequest||data.requestId===-1)){
+   // The command answer (-1) cancels and stales any fallback request that
+   // the same keypress armed, so the text is not inserted twice.
+   if(data.requestId===-1){clearPasteTimer();pasteRequest++;}
+   else if(data.requestId!==pasteRequest)return;
+   // A native paste may have completed while the host answer was in flight.
+   if(performance.now()-lastNativePasteAt<NATIVE_PASTE_GUARD_MS){log('текст от хоста пришёл после нативной вставки — пропускаю');return;}
+   if(data.text===lastFallbackPaste.text&&performance.now()-lastFallbackPaste.at<NATIVE_PASTE_GUARD_MS)return;
+   log(`вставляю текст от хоста (запрос ${data.requestId}): ${data.text.length} символов`);
+   insertPastedText(data.text);
+  }
+  return;
+ }
  if(data.type==='plantuml'&&typeof data.code==='string'){
   const uri=typeof data.uri==='string'?data.uri:'';
   plantumlResults.set(data.code,uri);plantumlPending.delete(data.code);

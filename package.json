@@ -2,7 +2,7 @@
   "name": "rmdeditor",
   "displayName": "RMdEditor",
   "description": "Obsidian-style Markdown live editing with Mermaid",
-  "version": "0.1.37",
+  "version": "0.1.39",
   "publisher": "local",
   "engines": {
     "vscode": "^1.95.0"
@@ -24,9 +24,22 @@
         "title": "RMdEditor: показать журнал"
       },
       {
+        "command": "rmdeditor.paste",
+        "title": "RMdEditor: вставить из буфера обмена",
+        "enablement": "activeCustomEditorId == 'rmdeditor.live'"
+      },
+      {
         "command": "rmdeditor.insertTable2x2",
         "title": "RMdEditor: вставить пустую таблицу 2×2",
         "enablement": "activeCustomEditorId == 'rmdeditor.live'"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "rmdeditor.paste",
+        "key": "ctrl+v",
+        "mac": "cmd+v",
+        "when": "activeCustomEditorId == 'rmdeditor.live' && !inputFocus"
       }
     ],
     "customEditors": [
