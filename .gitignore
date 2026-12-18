@@ -3,3 +3,4 @@ dist/
 *.vsix
 test-results/
 playwright-report/
+.zcode/
