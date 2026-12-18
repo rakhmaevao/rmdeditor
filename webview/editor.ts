@@ -745,6 +745,33 @@ const multiCursorKeys=keymap.of([
  {key:'Mod-Shift-ArrowUp',run:addCursorAbove},
  {key:'Mod-Shift-ArrowDown',run:addCursorBelow},
 ]);
+// Mod-b toggles `**bold**` around every selection range. Edge whitespace
+// stays outside the stars (Markdown ignores a delimiter next to a space); a
+// range that already carries the stars loses them, so the key works both ways.
+// An empty caret gets an empty pair to type into.
+function toggleStrong(view:EditorView){
+  const{state}=view;
+  const changes=state.changeByRange(range=>{
+    if(range.empty)return{range:EditorSelection.cursor(range.from+2),changes:{from:range.from,insert:'****'}};
+    let{from,to}=range;
+    const selected=state.sliceDoc(from,to);
+    // Already bold: the stars are either inside the selection or hug it.
+    if(selected.length>4&&selected.startsWith('**')&&selected.endsWith('**')){
+      const changes=[{from:from,to:from+2},{from:to-2,to:to}];
+      return{range:EditorSelection.range(from,to-4),changes};
+    }
+    if(state.sliceDoc(Math.max(0,from-2),from)==='**'&&state.sliceDoc(to,to+2)==='**'){
+      const changes=[{from:from-2,to:from},{from:to,to:to+2}];
+      return{range:EditorSelection.range(from-2,to-2),changes};
+    }
+    const lead=selected.match(/^\s*/)![0].length,trail=selected.slice(lead).match(/\s*$/)![0].length;
+    from+=lead;to-=trail;
+    const changes=[{from:from,to:from,insert:'**'},{from:to,to:to,insert:'**'}];
+    return{range:EditorSelection.range(from+2,to+2),changes};
+  });
+  view.dispatch({...changes,scrollIntoView:true,userEvent:'input.bold'});
+  return true;
+}
 // Alt+click plants an extra cursor and Alt+drag selects a column — one range
 // per line between the press point and the pointer. This mirrors VS Code with
 // Alt as the multi-cursor modifier; the rectangle math (tab-aware via
@@ -1033,6 +1060,9 @@ window.addEventListener('message',({data})=>{
     EditorView.clickAddsSelectionRange.of(event=>event.altKey&&event.button===0&&!event.shiftKey),
     altSelectionStyle,
     keymap.of([...searchKeymap,{key:'Mod-h',run:v=>{replaceShown=true;return openSearchPanel(v);}},...defaultKeymap,...historyKeymap]),
+    // Mod-b is bound ahead of the default keymap: the browser's own bold
+    // (contenteditable execCommand) must never fire inside the webview.
+    keymap.of([{key:'Mod-b',run:toggleStrong}]),
     EditorView.lineWrapping,live,EditorView.updateListener.of(u=>{
      if(u.docChanged&&!external)flush();
      if(u.docChanged||u.selectionSet){
